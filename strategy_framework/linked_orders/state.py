@@ -261,6 +261,11 @@ class FillIntake:
             del self._seen[next(iter(self._seen))]
         return True
 
+    def forget(self, fill: LegFill) -> None:
+        """Un-see an accepted fill whose application did not persist, so it can be replayed."""
+        if fill.fill_id is not None:
+            self._seen.pop((fill.client_order_id, fill.fill_id), None)
+
 
 # --------------------------------------------------------------------------- context
 

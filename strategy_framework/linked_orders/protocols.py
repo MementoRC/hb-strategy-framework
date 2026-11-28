@@ -66,7 +66,9 @@ class EmulationVenue(Protocol):
         """Place the leg, attaching `link_tag`, and return the link tag (`str(link_tag)`).
 
         A lost reply raises `OrderOutcomeUnknownError` (with `.client_order_id`, the tag, or None
-        when unknown); any other exception means the order was definitely not placed.
+        when unknown; its `str` annotation is owned by data-type-primitives, so a None here is a
+        runtime value the manager already handles); any other exception means the order was
+        definitely not placed.
         """
         ...
 

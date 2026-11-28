@@ -252,6 +252,7 @@ class EmulatedLinkedOrderManager:
         self._allocator = allocator
         self._live_foreign_ids: set[GroupId] = set()
         self._warned_undecodable: set[tuple[str, str]] = set()
+        self._undecodable_cap_logged = False
         self._next_id = 0
         if allocator is None:
             self._next_id = self._checked_lower_bound()
@@ -652,20 +653,30 @@ class EmulatedLinkedOrderManager:
         async with group.lock:
             rec = group.record
             replay: list[OrderState | LegFill] = []
+            saved_buffer = self._buffer
             if snapshot is not None and rec.legs[index].client_order_id is None:
                 cid = adopted_cid(rec.legs[index], snapshot)
                 self._warn_cid_disagreement(rec.target, rec.legs[index].link_tag, snapshot, cid)
                 replay = self._take_buffered(cid)
-            trans = apply_snapshot(
-                rec,
-                index,
-                snapshot,
-                self._now(),
-                closed=group.closed,
-                confirmations=self._config.understated_fill_confirmations,
-                replay=replay,
-            )
-            return self._commit(group, trans)
+            try:
+                trans = apply_snapshot(
+                    rec,
+                    index,
+                    snapshot,
+                    self._now(),
+                    closed=group.closed,
+                    confirmations=self._config.understated_fill_confirmations,
+                    replay=replay,
+                )
+                return self._commit(group, trans)
+            except BaseException:
+                # The adoption did not persist: keep the buffered reports for a later replay.
+                group.record = rec
+                self._buffer = saved_buffer
+                for item in replay:
+                    if isinstance(item, LegFill):
+                        self._intake.forget(item)
+                raise
 
     @staticmethod
     def _warn_cid_disagreement(
@@ -766,12 +777,33 @@ class EmulatedLinkedOrderManager:
             else leg
             for leg in record.legs
         )
+        migrated = tuple(self._migrate_cid(record, leg) for leg in record.legs)
+        if migrated != record.legs:
+            self._store.save(durable(replace(record, legs=migrated)))
+            legs = tuple(
+                replace(leg, client_order_id=new.client_order_id)
+                for leg, new in zip(legs, migrated, strict=True)
+            )
         group = _Group(replace(record, legs=legs))
         self._groups[record.group_id] = group
         for leg in legs:
             if leg.client_order_id is not None:
                 self._by_cid[leg.client_order_id] = record.group_id
         return group
+
+    @staticmethod
+    def _migrate_cid(record: GroupRecord, leg: LegRecord) -> LegRecord:
+        """Records from the old contract may hold a venue-native cid: the cid is now the tag."""
+        if leg.link_tag is None or leg.client_order_id in (None, str(leg.link_tag)):
+            return leg
+        logger.warning(
+            "migrating leg cid to link tag (group=%s, leg=%s, cid=%s, link_tag=%s)",
+            record.group_id,
+            leg.leg_index,
+            leg.client_order_id,
+            leg.link_tag,
+        )
+        return replace(leg, client_order_id=str(leg.link_tag))
 
     async def _reconcile_store_to_venue(self, group: _Group) -> None:
         for leg in list(group.record.legs):
@@ -790,10 +822,12 @@ class EmulatedLinkedOrderManager:
         orphans: set[GroupId] = set()
         for target in targets:
             for snap in await self._list_open(target):
+                if snap.link_tag is None:  # nothing to decode: fall back to the client order id
+                    await self._match_tagless(snap, target)
+                    continue
                 decoded = self._decode(snap.link_tag)
                 if decoded is None:
-                    if snap.link_tag is not None:
-                        self._log_undecodable(target, snap.link_tag)
+                    self._log_undecodable(target, snap.link_tag)
                     continue
                 group_id, index = decoded
                 if self._allocator is None:
@@ -811,14 +845,38 @@ class EmulatedLinkedOrderManager:
                     await self._match_leg(group, index, snap)
         return orphans
 
+    async def _match_tagless(self, snap: LegSnapshot, target: str) -> None:
+        """A snapshot without a link tag can only be matched to a stored leg by its cid."""
+        group = self._group_for(snap.client_order_id)
+        index = None
+        if group is not None:
+            index = next(
+                (
+                    leg.leg_index
+                    for leg in group.record.legs
+                    if leg.client_order_id == snap.client_order_id
+                ),
+                None,
+            )
+        if group is None or index is None:
+            logger.debug("tagless open leg matches no stored leg; skipped (%s)", target)
+            return
+        if self._valid_snapshot(snap, f"list_open_legs for {target}"):
+            await self._match_leg(group, index, snap)
+
     def _log_undecodable(self, target: str, tag: LinkTag) -> None:
         """WARNING once per (target, tag) per manager (bounded); DEBUG afterwards."""
         key = (target, repr(tag))
         if key in self._warned_undecodable:
             logger.debug("undecodable link tag on open leg; skipped (%s, %r)", target, tag)
             return
-        if len(self._warned_undecodable) < _UNDECODABLE_WARN_CAP:
-            self._warned_undecodable.add(key)
+        if len(self._warned_undecodable) >= _UNDECODABLE_WARN_CAP:
+            if not self._undecodable_cap_logged:
+                self._undecodable_cap_logged = True
+                logger.warning("undecodable-tag dedup cap reached; further ones at DEBUG")
+            logger.debug("undecodable link tag on open leg; skipped (%s, %r)", target, tag)
+            return
+        self._warned_undecodable.add(key)
         logger.warning(
             "undecodable link tag on open leg; skipped (target=%s, link_tag=%r)", target, tag
         )

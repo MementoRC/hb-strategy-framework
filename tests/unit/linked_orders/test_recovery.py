@@ -162,7 +162,9 @@ async def test_leg_filled_while_down_cancels_the_sibling(
     venue.fill("fake-1", 1)  # filled while the process was down
     fresh = restart(venue, codec, clock, durable_store)
     await fresh.recover([TARGET])
-    assert [c[2] for c in venue.calls("cancel_leg")] == ["fake-2"]
+    # the stored cid migrated to the tag, and the contract cancels by tag
+    assert [c[2] for c in venue.calls("cancel_leg")] == ["hbl-1-1"]
+    assert venue.orders["fake-2"].state.name == "CANCELED"
     assert fresh.get_handle("1").state is S.COMPLETED
 
 

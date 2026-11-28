@@ -226,8 +226,8 @@ class FakeEmulationVenue:
 
     async def cancel_leg(self, target: str, client_order_id: str) -> CancelOutcome:
         self.call_log.append(("cancel_leg", target, client_order_id))
-        outcome = self._cancel.popleft() if self._cancel else self._default_cancel(client_order_id)
-        order = self.orders.get(client_order_id)
+        order = self._resolve(client_order_id)
+        outcome = self._cancel.popleft() if self._cancel else self._default_cancel(order)
         if order is not None and order.state not in _TERMINAL:
             if outcome is CancelOutcome.CANCELED:
                 order.state = OrderState.CANCELED
@@ -236,8 +236,15 @@ class FakeEmulationVenue:
         await self._delay("cancel_leg")
         return outcome
 
-    def _default_cancel(self, client_order_id: str) -> CancelOutcome:
-        order = self.orders.get(client_order_id)
+    def _resolve(self, key: str) -> _FakeOrder | None:
+        """Find an order by its venue cid or by its link tag (str form), in every mode."""
+        order = self.orders.get(key)
+        if order is not None:
+            return order
+        return next((o for o in self.orders.values() if str(o.link_tag) == key), None)
+
+    @staticmethod
+    def _default_cancel(order: _FakeOrder | None) -> CancelOutcome:
         if order is None:
             return CancelOutcome.NOT_FOUND
         if order.state is OrderState.FILLED:
@@ -261,7 +268,7 @@ class FakeEmulationVenue:
 
     def _lookup(self, client_order_id: str | None, link_tag: LinkTag | None) -> LegSnapshot | None:
         for order in self.orders.values():
-            if order.client_order_id == client_order_id or (
+            if client_order_id in (order.client_order_id, str(order.link_tag)) or (
                 link_tag is not None and order.link_tag == link_tag
             ):
                 return self.snapshot(order.client_order_id)
