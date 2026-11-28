@@ -50,6 +50,19 @@ def venue() -> FakeEmulationVenue:
     return FakeEmulationVenue()
 
 
+async def test_default_mode_cancel_resolves_by_link_tag_as_well_as_fake_cid(
+    venue: FakeEmulationVenue,
+) -> None:
+    by_tag = await venue.place_leg(TARGET, _leg(), link_tag="hbl-1-0")
+    by_cid = await venue.place_leg(TARGET, _leg(), link_tag="hbl-1-1")
+    assert by_tag.startswith("fake-")
+    assert await venue.cancel_leg(TARGET, "hbl-1-0") is CancelOutcome.CANCELED
+    assert venue.orders[by_tag].state is OrderState.CANCELED
+    assert await venue.cancel_leg(TARGET, by_cid) is CancelOutcome.CANCELED
+    assert venue.orders[by_cid].state is OrderState.CANCELED
+    assert await venue.cancel_leg(TARGET, "hbl-9-9") is CancelOutcome.NOT_FOUND
+
+
 def test_fakes_satisfy_protocols(venue: FakeEmulationVenue) -> None:
     assert isinstance(venue, EmulationVenue)
     assert isinstance(StringLinkIdCodec(), LinkedOrderIdCodec)

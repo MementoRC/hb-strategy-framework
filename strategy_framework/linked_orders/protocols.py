@@ -48,21 +48,37 @@ class BoundedLinkIdCodec(Protocol):
 
 @runtime_checkable
 class EmulationVenue(Protocol):
-    """Native single-order venue operations used to emulate the link."""
+    """Native single-order venue operations used to emulate the link.
+
+    Identity contract: the venue `client_order_id` is ALWAYS the link tag (in `str` form for an
+    int tag). Fills (`LegFill.client_order_id`) and order updates carry it. A venue whose native
+    order handle differs (e.g. IB reports a numeric broker id) keeps that handle internal: its
+    adapter resolves the tag to the handle. `LegSnapshot.link_tag` is always set, and the
+    framework keys on it; `LegSnapshot.client_order_id` is informational only. The framework
+    treats tags as opaque and decodes them only through the injected codec.
+    """
 
     def supports_leg(self, target: str, leg: LegSpec) -> bool:
         """True if the venue can place this leg as a native, server-side order."""
         ...
 
     async def place_leg(self, target: str, leg: LegSpec, *, link_tag: LinkTag) -> str:
-        """Return the client_order_id. MUST attach `link_tag`.
+        """Place the leg, attaching `link_tag`, and return the link tag (`str(link_tag)`).
 
-        A lost reply raises `OrderOutcomeUnknownError` (with `.client_order_id`); any other
-        exception means the order was definitely not placed.
+        A lost reply raises `OrderOutcomeUnknownError` (with `.client_order_id`, the tag, or None
+        when unknown; its `str` annotation is owned by data-type-primitives, so a None here is a
+        runtime value the manager already handles); any other exception means the order was
+        definitely not placed.
         """
         ...
 
-    async def cancel_leg(self, target: str, client_order_id: str) -> CancelOutcome: ...
+    async def cancel_leg(self, target: str, client_order_id: str) -> CancelOutcome:
+        """Cancel by link tag: `client_order_id` receives the link tag (`str(link_tag)`).
+
+        The parameter name is kept for compatibility; the adapter resolves the tag to its
+        native handle.
+        """
+        ...
 
     async def get_leg(
         self,
@@ -71,10 +87,15 @@ class EmulationVenue(Protocol):
         client_order_id: str | None = None,
         link_tag: LinkTag | None = None,
     ) -> LegSnapshot | None:
-        """Look up by exactly one key. None means no record (NOT proof of non-placement)."""
+        """Look up by exactly one key (`client_order_id` here is the link tag in str form).
+
+        The snapshot MUST carry `link_tag`. None means no record (NOT proof of non-placement).
+        """
         ...
 
-    async def list_open_legs(self, target: str) -> Sequence[LegSnapshot]: ...
+    async def list_open_legs(self, target: str) -> Sequence[LegSnapshot]:
+        """Open legs on `target`; every snapshot MUST carry `link_tag`."""
+        ...
 
 
 @runtime_checkable

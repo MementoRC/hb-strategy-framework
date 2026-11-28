@@ -91,7 +91,7 @@ async def test_write_ahead_leg_without_id_is_adopted_by_tag(
     venue.release_all("place_leg")
     fresh = restart(venue, codec, clock, durable_store)
     await fresh.recover([TARGET])
-    assert leg(fresh, 0).client_order_id == "fake-1"
+    assert leg(fresh, 0).client_order_id == "hbl-1-0"  # adopts its own tag, not the venue cid
     assert leg(fresh, 0).status is LS.OPEN
     # the missing second leg had no write-ahead record: it is submitted now
     assert fresh.get_handle("1").state is S.ARMED
@@ -147,7 +147,7 @@ async def test_tick_adopts_a_tagged_leg_once_the_venue_can_find_it(
     assert leg(fresh, 0).client_order_id is None
     clock.advance(1.0)  # the tag lookup is backed off like any other retry
     await fresh.tick()  # the lookup by tag now succeeds
-    assert leg(fresh, 0).client_order_id == "fake-1"
+    assert leg(fresh, 0).client_order_id == "hbl-1-0"  # adopts its own tag, not the venue cid
     assert leg(fresh, 0).status is LS.CANCELED
 
 
@@ -162,7 +162,9 @@ async def test_leg_filled_while_down_cancels_the_sibling(
     venue.fill("fake-1", 1)  # filled while the process was down
     fresh = restart(venue, codec, clock, durable_store)
     await fresh.recover([TARGET])
-    assert [c[2] for c in venue.calls("cancel_leg")] == ["fake-2"]
+    # the stored cid migrated to the tag, and the contract cancels by tag
+    assert [c[2] for c in venue.calls("cancel_leg")] == ["hbl-1-1"]
+    assert venue.orders["fake-2"].state.name == "CANCELED"
     assert fresh.get_handle("1").state is S.COMPLETED
 
 
@@ -225,7 +227,8 @@ async def test_conflicting_id_at_a_leg_index_is_link_broken(
 ) -> None:
     await manager.place_oco(TARGET, oco_spec())
     stored = durable_store.load_all()[0]
-    legs = (replace(stored.legs[0], client_order_id="other"), stored.legs[1])
+    # recover matches on the link tag: a different stored tag at the index is the conflict
+    legs = (replace(stored.legs[0], link_tag="hbl-9-0"), stored.legs[1])
     durable_store.save(replace(stored, legs=legs))
     fresh = restart(venue, codec, clock, durable_store, emitter)
     await fresh.recover([TARGET])
@@ -264,7 +267,8 @@ async def test_orphans_are_cancelled_when_configured(
     config = LinkedOrderManagerConfig(enabled=True, cancel_orphans=True)
     fresh = restart(venue, codec, clock, SpyStore(), config=config)
     await fresh.recover([TARGET])
-    assert sorted(c[2] for c in venue.calls("cancel_leg")) == ["fake-1", "fake-2"]
+    # the contract: orphan cancel receives the link tag, not the venue cid
+    assert sorted(c[2] for c in venue.calls("cancel_leg")) == ["hbl-1-0", "hbl-1-1"]
 
 
 async def _boom(*_a: object, **_k: object) -> object:

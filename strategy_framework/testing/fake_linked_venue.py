@@ -104,6 +104,7 @@ class _FakeOrder:
     amount: Decimal
     state: OrderState = OrderState.OPEN
     filled: Decimal = Decimal(0)
+    snapshot_cid: str = ""
 
 
 class FakeEmulationVenue:
@@ -111,9 +112,23 @@ class FakeEmulationVenue:
 
     The effect of a call (an order placed, a cancel applied) happens first; only the *reply*
     waits for `release()` when the method is held. That models a slow or lost reply.
+
+    By default the venue cid is a synthetic `fake-N`. `tag_cids=True` follows the
+    EmulationVenue contract (Kraken-like): the cid IS the link tag. `numeric_snapshot_cids=True`
+    (IB-like, implies `tag_cids`) additionally reports a numeric broker id as
+    `LegSnapshot.client_order_id`, with `link_tag` carrying the tag; a lost reply then carries no
+    id, and fills and cancels still use the tag.
     """
 
-    def __init__(self, native_types: Iterable[OrderType] | None = None) -> None:
+    def __init__(
+        self,
+        native_types: Iterable[OrderType] | None = None,
+        *,
+        tag_cids: bool = False,
+        numeric_snapshot_cids: bool = False,
+    ) -> None:
+        self.numeric_snapshot_cids = numeric_snapshot_cids
+        self.tag_cids = tag_cids or numeric_snapshot_cids
         self.native_types: frozenset[OrderType] = (
             frozenset(OrderType) if native_types is None else frozenset(native_types)
         )
@@ -181,7 +196,7 @@ class FakeEmulationVenue:
 
     def snapshot(self, client_order_id: str) -> LegSnapshot:
         order = self.orders[client_order_id]
-        return LegSnapshot(client_order_id, order.link_tag, order.state, order.filled)
+        return LegSnapshot(order.snapshot_cid, order.link_tag, order.state, order.filled)
 
     def calls(self, method: str) -> list[tuple[str, ...]]:
         return [call for call in self.call_log if call[0] == method]
@@ -199,18 +214,20 @@ class FakeEmulationVenue:
             msg = "venue rejected the order"
             raise VenueRejectedError(msg)
         self._seq += 1
-        cid = f"fake-{self._seq}"
-        self.orders[cid] = _FakeOrder(target, cid, link_tag, leg.amount)
+        cid = str(link_tag) if self.tag_cids else f"fake-{self._seq}"
+        snapshot_cid = str(1_000_000 + self._seq) if self.numeric_snapshot_cids else cid
+        self.orders[cid] = _FakeOrder(target, cid, link_tag, leg.amount, snapshot_cid=snapshot_cid)
         await self._delay("place_leg")
         if mode == "unknown":
             msg = "reply lost"
-            raise OrderOutcomeUnknownError(msg, client_order_id=cid)
+            lost_id = None if self.numeric_snapshot_cids else cid  # IB: no id in a lost reply
+            raise OrderOutcomeUnknownError(msg, client_order_id=lost_id)  # type: ignore[arg-type]
         return cid
 
     async def cancel_leg(self, target: str, client_order_id: str) -> CancelOutcome:
         self.call_log.append(("cancel_leg", target, client_order_id))
-        outcome = self._cancel.popleft() if self._cancel else self._default_cancel(client_order_id)
-        order = self.orders.get(client_order_id)
+        order = self._resolve(client_order_id)
+        outcome = self._cancel.popleft() if self._cancel else self._default_cancel(order)
         if order is not None and order.state not in _TERMINAL:
             if outcome is CancelOutcome.CANCELED:
                 order.state = OrderState.CANCELED
@@ -219,8 +236,15 @@ class FakeEmulationVenue:
         await self._delay("cancel_leg")
         return outcome
 
-    def _default_cancel(self, client_order_id: str) -> CancelOutcome:
-        order = self.orders.get(client_order_id)
+    def _resolve(self, key: str) -> _FakeOrder | None:
+        """Find an order by its venue cid or by its link tag (str form), in every mode."""
+        order = self.orders.get(key)
+        if order is not None:
+            return order
+        return next((o for o in self.orders.values() if str(o.link_tag) == key), None)
+
+    @staticmethod
+    def _default_cancel(order: _FakeOrder | None) -> CancelOutcome:
         if order is None:
             return CancelOutcome.NOT_FOUND
         if order.state is OrderState.FILLED:
@@ -244,7 +268,7 @@ class FakeEmulationVenue:
 
     def _lookup(self, client_order_id: str | None, link_tag: LinkTag | None) -> LegSnapshot | None:
         for order in self.orders.values():
-            if order.client_order_id == client_order_id or (
+            if client_order_id in (order.client_order_id, str(order.link_tag)) or (
                 link_tag is not None and order.link_tag == link_tag
             ):
                 return self.snapshot(order.client_order_id)

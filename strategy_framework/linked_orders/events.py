@@ -11,7 +11,7 @@ if TYPE_CHECKING:
 
     from data_type_primitives import LinkKind
 
-    from strategy_framework.linked_orders.types import DegradedReason, GroupState
+    from strategy_framework.linked_orders.types import DegradedReason, GroupState, LinkTag
 
 LINKED_GROUP_EVENT = "linked.group"
 
@@ -47,3 +47,4 @@ class LinkedGroupEvent:
     deferred: bool = False
     residual_filled: Decimal | None = None
     detail: str = ""
+    link_tag: LinkTag | None = None  # ORPHAN_FOUND: the tag (client_order_ids holds the venue cid)

@@ -67,6 +67,7 @@ from strategy_framework.linked_orders.state import (
     FillIntake,
     GetLeg,
     Persist,
+    adopted_cid,
     apply_cancel_outcome,
     apply_fill,
     apply_snapshot,
@@ -120,12 +121,14 @@ if TYPE_CHECKING:
         BracketHandle,
         GroupId,
         GroupRecord,
+        LegRecord,
         LegSnapshot,
         LinkTag,
         OcoHandle,
     )
 
 logger = logging.getLogger(__name__)
+_UNDECODABLE_WARN_CAP = 1024
 
 _WARNED_KINDS = frozenset({LinkedEventKind.DEGRADED, LinkedEventKind.SHUTDOWN_OPEN})
 _PLACEABLE_STATUSES = frozenset({LegStatus.PENDING_CREATE, LegStatus.UNKNOWN})
@@ -248,6 +251,8 @@ class EmulatedLinkedOrderManager:
         self._recovered = False
         self._allocator = allocator
         self._live_foreign_ids: set[GroupId] = set()
+        self._warned_undecodable: set[tuple[str, str]] = set()
+        self._undecodable_cap_logged = False
         self._next_id = 0
         if allocator is None:
             self._next_id = self._checked_lower_bound()
@@ -646,15 +651,45 @@ class EmulatedLinkedOrderManager:
         self, group: _Group, index: int, snapshot: LegSnapshot | None
     ) -> list[_IoAction]:
         async with group.lock:
-            trans = apply_snapshot(
-                group.record,
-                index,
-                snapshot,
-                self._now(),
-                closed=group.closed,
-                confirmations=self._config.understated_fill_confirmations,
+            rec = group.record
+            replay: list[OrderState | LegFill] = []
+            saved_buffer = self._buffer
+            if snapshot is not None and rec.legs[index].client_order_id is None:
+                cid = adopted_cid(rec.legs[index], snapshot)
+                self._warn_cid_disagreement(rec.target, rec.legs[index].link_tag, snapshot, cid)
+                replay = self._take_buffered(cid)
+            try:
+                trans = apply_snapshot(
+                    rec,
+                    index,
+                    snapshot,
+                    self._now(),
+                    closed=group.closed,
+                    confirmations=self._config.understated_fill_confirmations,
+                    replay=replay,
+                )
+                return self._commit(group, trans)
+            except BaseException:
+                # The adoption did not persist: keep the buffered reports for a later replay.
+                group.record = rec
+                self._buffer = saved_buffer
+                for item in replay:
+                    if isinstance(item, LegFill):
+                        self._intake.forget(item)
+                raise
+
+    @staticmethod
+    def _warn_cid_disagreement(
+        target: str, tag: LinkTag | None, snapshot: LegSnapshot, adopted: str
+    ) -> None:
+        if snapshot.client_order_id != adopted:
+            logger.warning(
+                "venue client_order_id disagrees with link tag; EmulationVenue contract "
+                "requires the tag (target=%s, link_tag=%s, venue client_order_id=%s)",
+                target,
+                tag,
+                snapshot.client_order_id,
             )
-            return self._commit(group, trans)
 
     async def _safe_get(
         self, target: str, *, client_order_id: str | None = None, link_tag: LinkTag | None = None
@@ -742,12 +777,33 @@ class EmulatedLinkedOrderManager:
             else leg
             for leg in record.legs
         )
+        migrated = tuple(self._migrate_cid(record, leg) for leg in record.legs)
+        if migrated != record.legs:
+            self._store.save(durable(replace(record, legs=migrated)))
+            legs = tuple(
+                replace(leg, client_order_id=new.client_order_id)
+                for leg, new in zip(legs, migrated, strict=True)
+            )
         group = _Group(replace(record, legs=legs))
         self._groups[record.group_id] = group
         for leg in legs:
             if leg.client_order_id is not None:
                 self._by_cid[leg.client_order_id] = record.group_id
         return group
+
+    @staticmethod
+    def _migrate_cid(record: GroupRecord, leg: LegRecord) -> LegRecord:
+        """Records from the old contract may hold a venue-native cid: the cid is now the tag."""
+        if leg.link_tag is None or leg.client_order_id in (None, str(leg.link_tag)):
+            return leg
+        logger.warning(
+            "migrating leg cid to link tag (group=%s, leg=%s, cid=%s, link_tag=%s)",
+            record.group_id,
+            leg.leg_index,
+            leg.client_order_id,
+            leg.link_tag,
+        )
+        return replace(leg, client_order_id=str(leg.link_tag))
 
     async def _reconcile_store_to_venue(self, group: _Group) -> None:
         for leg in list(group.record.legs):
@@ -766,8 +822,12 @@ class EmulatedLinkedOrderManager:
         orphans: set[GroupId] = set()
         for target in targets:
             for snap in await self._list_open(target):
+                if snap.link_tag is None:  # nothing to decode: fall back to the client order id
+                    await self._match_tagless(snap, target)
+                    continue
                 decoded = self._decode(snap.link_tag)
                 if decoded is None:
+                    self._log_undecodable(target, snap.link_tag)
                     continue
                 group_id, index = decoded
                 if self._allocator is None:
@@ -784,6 +844,42 @@ class EmulatedLinkedOrderManager:
                 else:
                     await self._match_leg(group, index, snap)
         return orphans
+
+    async def _match_tagless(self, snap: LegSnapshot, target: str) -> None:
+        """A snapshot without a link tag can only be matched to a stored leg by its cid."""
+        group = self._group_for(snap.client_order_id)
+        index = None
+        if group is not None:
+            index = next(
+                (
+                    leg.leg_index
+                    for leg in group.record.legs
+                    if leg.client_order_id == snap.client_order_id
+                ),
+                None,
+            )
+        if group is None or index is None:
+            logger.debug("tagless open leg matches no stored leg; skipped (%s)", target)
+            return
+        if self._valid_snapshot(snap, f"list_open_legs for {target}"):
+            await self._match_leg(group, index, snap)
+
+    def _log_undecodable(self, target: str, tag: LinkTag) -> None:
+        """WARNING once per (target, tag) per manager (bounded); DEBUG afterwards."""
+        key = (target, repr(tag))
+        if key in self._warned_undecodable:
+            logger.debug("undecodable link tag on open leg; skipped (%s, %r)", target, tag)
+            return
+        if len(self._warned_undecodable) >= _UNDECODABLE_WARN_CAP:
+            if not self._undecodable_cap_logged:
+                self._undecodable_cap_logged = True
+                logger.warning("undecodable-tag dedup cap reached; further ones at DEBUG")
+            logger.debug("undecodable link tag on open leg; skipped (%s, %r)", target, tag)
+            return
+        self._warned_undecodable.add(key)
+        logger.warning(
+            "undecodable link tag on open leg; skipped (target=%s, link_tag=%r)", target, tag
+        )
 
     async def _list_open(self, target: str) -> Sequence[LegSnapshot]:
         try:
@@ -814,21 +910,35 @@ class EmulatedLinkedOrderManager:
                 leg_index=index,
                 client_order_ids=(snap.client_order_id,),
                 filled=(snap.filled,),
+                link_tag=snap.link_tag,
             )
         )
         if self._config.cancel_orphans:
+            tag = str(snap.link_tag)  # the contract: cancel_leg takes the link tag
             try:
-                await self._venue.cancel_leg(target, snap.client_order_id)
+                await self._venue.cancel_leg(target, tag)
             except Exception:
-                logger.warning("could not cancel orphan %s", snap.client_order_id, exc_info=True)
+                logger.warning("could not cancel orphan %s", tag, exc_info=True)
+
+    @staticmethod
+    def _leg_matches(leg: LegRecord, snap: LegSnapshot) -> bool:
+        """Tags are compared in str form (`LinkTag` is `str | int`, fills carry `str(tag)`).
+
+        Without a snapshot tag, fall back to the client order id (an unresolved placeable leg
+        matches anything).
+        """
+        if snap.link_tag is not None:
+            return leg.link_tag is not None and str(leg.link_tag) == str(snap.link_tag)
+        if leg.client_order_id is None:
+            return leg.status in _PLACEABLE_STATUSES
+        return leg.client_order_id == snap.client_order_id
 
     async def _match_leg(self, group: _Group, index: int, snap: LegSnapshot) -> None:
         rec = group.record
         leg = rec.legs[index] if index < len(rec.legs) else None
-        if leg is not None and leg.client_order_id == snap.client_order_id:
-            return
-        if leg is not None and leg.client_order_id is None and leg.status in _PLACEABLE_STATUSES:
-            await self._exec(group, await self._apply_snapshot(group, index, snap))
+        if leg is not None and self._leg_matches(leg, snap):
+            if leg.client_order_id is None and leg.status in _PLACEABLE_STATUSES:
+                await self._exec(group, await self._apply_snapshot(group, index, snap))
             return
         async with group.lock:
             trans = mark_link_broken(
