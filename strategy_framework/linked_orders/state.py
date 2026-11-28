@@ -822,6 +822,11 @@ def apply_fill(
     return _run(record, now, closed, lambda ctx: _merge_fill(ctx, index, fill))
 
 
+def adopted_cid(leg: LegRecord, snapshot: LegSnapshot) -> str:
+    """The client order id an unresolved leg adopts: its own link tag in str form."""
+    return str(leg.link_tag) if leg.link_tag is not None else snapshot.client_order_id
+
+
 def apply_snapshot(
     record: GroupRecord,
     leg_index: int,
@@ -830,15 +835,23 @@ def apply_snapshot(
     *,
     closed: bool = False,
     confirmations: int = DEFAULT_UNDERSTATED_FILL_CONFIRMATIONS,
+    replay: Sequence[OrderState | LegFill] = (),
 ) -> Transition:
-    """Row 6/21: a `get_leg` answer. A snapshot confirms; None is not proof of anything."""
+    """Row 6/21: a `get_leg` answer. A snapshot confirms; None is not proof of anything.
+
+    An unresolved leg adopts its OWN link tag (str form, as fills carry it) as its client order
+    id, never `snapshot.client_order_id` (a venue may report a native handle there). `replay`
+    holds the reports buffered under that id; they are applied before the snapshot.
+    """
 
     def body(ctx: _Ctx) -> None:
         if snapshot is None:
             ctx.merge(leg_index, LegStatus.UNKNOWN, _ZERO, confirmed=False)
             return
-        if ctx.rec.legs[leg_index].client_order_id is None:
-            ctx.set_leg(leg_index, client_order_id=snapshot.client_order_id)
+        leg = ctx.rec.legs[leg_index]
+        if leg.client_order_id is None:
+            ctx.set_leg(leg_index, client_order_id=adopted_cid(leg, snapshot))
+            _replay(ctx, leg_index, replay)
         ctx.merge(
             leg_index,
             LegStatus.from_order_state(snapshot.state),

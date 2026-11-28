@@ -104,6 +104,7 @@ class _FakeOrder:
     amount: Decimal
     state: OrderState = OrderState.OPEN
     filled: Decimal = Decimal(0)
+    snapshot_cid: str = ""
 
 
 class FakeEmulationVenue:
@@ -111,9 +112,23 @@ class FakeEmulationVenue:
 
     The effect of a call (an order placed, a cancel applied) happens first; only the *reply*
     waits for `release()` when the method is held. That models a slow or lost reply.
+
+    By default the venue cid is a synthetic `fake-N`. `tag_cids=True` follows the
+    EmulationVenue contract (Kraken-like): the cid IS the link tag. `numeric_snapshot_cids=True`
+    (IB-like, implies `tag_cids`) additionally reports a numeric broker id as
+    `LegSnapshot.client_order_id`, with `link_tag` carrying the tag; a lost reply then carries no
+    id, and fills and cancels still use the tag.
     """
 
-    def __init__(self, native_types: Iterable[OrderType] | None = None) -> None:
+    def __init__(
+        self,
+        native_types: Iterable[OrderType] | None = None,
+        *,
+        tag_cids: bool = False,
+        numeric_snapshot_cids: bool = False,
+    ) -> None:
+        self.numeric_snapshot_cids = numeric_snapshot_cids
+        self.tag_cids = tag_cids or numeric_snapshot_cids
         self.native_types: frozenset[OrderType] = (
             frozenset(OrderType) if native_types is None else frozenset(native_types)
         )
@@ -181,7 +196,7 @@ class FakeEmulationVenue:
 
     def snapshot(self, client_order_id: str) -> LegSnapshot:
         order = self.orders[client_order_id]
-        return LegSnapshot(client_order_id, order.link_tag, order.state, order.filled)
+        return LegSnapshot(order.snapshot_cid, order.link_tag, order.state, order.filled)
 
     def calls(self, method: str) -> list[tuple[str, ...]]:
         return [call for call in self.call_log if call[0] == method]
@@ -199,12 +214,14 @@ class FakeEmulationVenue:
             msg = "venue rejected the order"
             raise VenueRejectedError(msg)
         self._seq += 1
-        cid = f"fake-{self._seq}"
-        self.orders[cid] = _FakeOrder(target, cid, link_tag, leg.amount)
+        cid = str(link_tag) if self.tag_cids else f"fake-{self._seq}"
+        snapshot_cid = str(1_000_000 + self._seq) if self.numeric_snapshot_cids else cid
+        self.orders[cid] = _FakeOrder(target, cid, link_tag, leg.amount, snapshot_cid=snapshot_cid)
         await self._delay("place_leg")
         if mode == "unknown":
             msg = "reply lost"
-            raise OrderOutcomeUnknownError(msg, client_order_id=cid)
+            lost_id = None if self.numeric_snapshot_cids else cid  # IB: no id in a lost reply
+            raise OrderOutcomeUnknownError(msg, client_order_id=lost_id)  # type: ignore[arg-type]
         return cid
 
     async def cancel_leg(self, target: str, client_order_id: str) -> CancelOutcome:
