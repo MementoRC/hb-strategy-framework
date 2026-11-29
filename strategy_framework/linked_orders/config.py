@@ -43,11 +43,12 @@ class LinkedOrderManagerConfig:
     accepted.
     `require_recover_before_place`: when True, placing raises `RecoveryRequiredError` until
     `recover()` has completed successfully.
-    `allow_volatile_group_ids`: without an `allocator` and without a store implementing
-    `GroupIdHighWaterStore`, group ids (hence link tags) live in memory only and can repeat
-    after a restart; IB silently drops fills for a reused tag. The manager constructor then
-    logs a WARNING (a future release will make it an error) unless this is True. Set it for
-    backtests, tests and single-shot runs only.
+    `allow_volatile_store`: accepts a store whose records and group ids do not survive a
+    restart. Without an `allocator` the manager constructor otherwise raises
+    `VolatileGroupIdError` unless the store is durable and implements `GroupIdHighWaterStore`
+    (IB silently drops fills for a reused tag). Set it for backtests and tests only.
+    `allow_volatile_group_ids`: DEPRECATED alias that waives only the group-id check at
+    construction (not the record placement gate); logs a deprecation message.
     """
 
     enabled: bool = False

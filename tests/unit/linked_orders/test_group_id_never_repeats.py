@@ -13,6 +13,7 @@ from strategy_framework.linked_orders import (
     LinkedGroupStore,
     LinkedOrderError,
     RecoveryRequiredError,
+    VolatileGroupIdError,
 )
 from strategy_framework.linked_orders.config import LinkedOrderManagerConfig
 from strategy_framework.linked_orders.manager import _GROUP_ID_EPOCH
@@ -238,6 +239,11 @@ async def test_store_without_hwm_still_satisfies_protocol_and_works(
     plain = Plain()
     assert isinstance(plain, LinkedGroupStore)
     assert not isinstance(plain, GroupIdHighWaterStore)
-    manager = make_manager(venue, codec, clock, None, plain, NO_FLOOR)  # type: ignore[arg-type]
+    with pytest.raises(VolatileGroupIdError):
+        make_manager(venue, codec, clock, None, plain, NO_FLOOR)  # type: ignore[arg-type]
+    opted_out = LinkedOrderManagerConfig(
+        enabled=True, group_id_time_factor=0, allow_volatile_store=True
+    )
+    manager = make_manager(venue, codec, clock, None, plain, opted_out)  # type: ignore[arg-type]
     await manager.place_oco(TARGET, oco_spec())
     assert _gids(venue)[-1] == 1

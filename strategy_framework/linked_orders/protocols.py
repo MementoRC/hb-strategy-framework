@@ -123,10 +123,10 @@ class GroupIdHighWaterStore(Protocol):
     older CLOSED order and misattribute its state or fills. A store that can persist this survives
     a wiped group table. Detected with `isinstance`.
 
-    Optional attribute (not a Protocol member, so existing stores still satisfy `isinstance`):
-    `group_id_hwm_durable: bool`, read with `getattr(store, "group_id_hwm_durable", True)`. Set it
-    to False when the mark does not survive a process restart (e.g. `InMemoryLinkedGroupStore`);
-    the manager then treats the store as volatile for group-id purposes.
+    `store.durable` covers the mark too: for a store implementing this capability it must mean
+    the records AND the mark survive a restart. The optional attribute `group_id_hwm_durable`
+    is DEPRECATED; if set it still overrides `store.durable` for the mark and logs a
+    deprecation message at manager construction.
     """
 
     def load_group_id_hwm(self) -> GroupId | None:

@@ -22,6 +22,7 @@ from strategy_framework.linked_orders.errors import (
     LinkIdCodecError,
     RecoveryRequiredError,
     UnsupportedLegError,
+    VolatileGroupIdError,
     VolatileStoreError,
 )
 from strategy_framework.linked_orders.events import (
@@ -92,6 +93,7 @@ __all__ = [
     "OcoHandle",
     "RecoveryRequiredError",
     "UnsupportedLegError",
+    "VolatileGroupIdError",
     "VolatileStoreError",
     "group_id_of",
     "group_record_from_dict",
