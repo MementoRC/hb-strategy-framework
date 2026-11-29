@@ -30,6 +30,19 @@ class VolatileStoreError(LinkedOrderError):
         )
 
 
+class VolatileGroupIdError(VolatileStoreError):
+    """No allocator and no durable `GroupIdHighWaterStore`: group ids can repeat after a restart."""
+
+    def __init__(self) -> None:
+        LinkedOrderError.__init__(
+            self,
+            "group ids, and therefore link tags, can repeat after a restart (no allocator and "
+            "no durable GroupIdHighWaterStore), and IB silently drops fills for a reused tag; "
+            "pass allocator=, use a durable store implementing GroupIdHighWaterStore, or set "
+            "allow_volatile_store=True (tests and backtests only)",
+        )
+
+
 class UnsupportedLegError(LinkedOrderError):
     """The venue cannot place this leg as a native order."""
 

@@ -35,3 +35,9 @@ def test_pre_existing_field_order_unchanged() -> None:
 def test_allow_volatile_group_ids_rejects_non_bool(value: object) -> None:
     with pytest.raises(TypeError, match="allow_volatile_group_ids"):
         LinkedOrderManagerConfig(allow_volatile_group_ids=value)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("value", ["false", "yes", 1, 0, None])
+def test_allow_volatile_store_rejects_non_bool(value: object) -> None:
+    with pytest.raises(TypeError, match="allow_volatile_store"):
+        LinkedOrderManagerConfig(allow_volatile_store=value)  # type: ignore[arg-type]

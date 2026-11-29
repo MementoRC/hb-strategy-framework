@@ -49,6 +49,7 @@ from strategy_framework.linked_orders.errors import (
     LinkIdCodecError,
     RecoveryRequiredError,
     UnsupportedLegError,
+    VolatileGroupIdError,
     VolatileStoreError,
 )
 from strategy_framework.linked_orders.events import (
@@ -202,10 +203,16 @@ class EmulatedLinkedOrderManager:
     `cancel_leg` is logged, not raised, so a leg may stay live). Shared-account deployments
     must leave `cancel_orphans` off, or scope ownership themselves.
 
-    Without an `allocator`, a store without a durable `GroupIdHighWaterStore` (not implemented,
-    or `group_id_hwm_durable` False) and `config.allow_volatile_group_ids` False, construction
-    logs a WARNING (volatile ids currently log a WARNING; a future release will make this an
-    error).
+    Without an `allocator`, the store must be `durable` and implement `GroupIdHighWaterStore`,
+    else construction raises `VolatileGroupIdError` unless `config.allow_volatile_store` is set
+    (then it logs a WARNING). `group_id_hwm_durable` (store attribute) and
+    `config.allow_volatile_group_ids` are deprecated: the attribute still overrides
+    `store.durable` for the id check, the flag still waives the id check only; both log a
+    deprecation message at construction.
+
+    One manager per store: the high-water mark is read at construction and written on
+    allocation without cross-process locking, so two managers sharing one durable store can
+    derive the same ids. Multi-instance or multi-host uniqueness is the `allocator`'s job.
 
     Mode switching: allocator mode does not advance the high-water store. Switching a deployment
     from allocator mode back to the legacy id source is unsafe unless its id range is
@@ -230,18 +237,9 @@ class EmulatedLinkedOrderManager:
         self._codec = codec
         self._config = config
         self._store: LinkedGroupStore = store if store is not None else InMemoryLinkedGroupStore()
-        durable_hwm = isinstance(self._store, GroupIdHighWaterStore) and getattr(
-            self._store, "group_id_hwm_durable", True
-        )
-        if allocator is None and not durable_hwm and not config.allow_volatile_group_ids:
-            logger.warning(
-                "group ids, and therefore link tags, can repeat after a restart (no allocator "
-                "and no durable group-id high-water mark in the store), and IB silently drops "
-                "fills for a reused tag; pass allocator=, use a store implementing "
-                "GroupIdHighWaterStore whose HWM is durable (group_id_hwm_durable not False), "
-                "or set allow_volatile_group_ids=True; "
-                "this will become an error in a future release"
-            )
+        override = self._log_group_id_deprecations(config)
+        if allocator is None:
+            self._check_group_id_source(config, override)
         self._clock: ClockProtocol = clock if clock is not None else _SystemClock()
         self._bus = bus
         self._groups: dict[GroupId, _Group] = {}
@@ -256,6 +254,33 @@ class EmulatedLinkedOrderManager:
         self._next_id = 0
         if allocator is None:
             self._next_id = self._checked_lower_bound()
+
+    def _log_group_id_deprecations(self, config: LinkedOrderManagerConfig) -> object:
+        """Log deprecation messages (also in allocator mode); return the store override."""
+        override = getattr(self._store, "group_id_hwm_durable", None)
+        if override is not None:
+            logger.warning(
+                "store.group_id_hwm_durable is deprecated; store.durable now covers the "
+                "group-id high-water mark too (the attribute is still honoured as an override)"
+            )
+        if config.allow_volatile_group_ids:
+            logger.warning(
+                "config.allow_volatile_group_ids is deprecated; use allow_volatile_store=True"
+            )
+        return override
+
+    def _check_group_id_source(self, config: LinkedOrderManagerConfig, override: object) -> None:
+        """Fail closed unless group ids survive a restart (or the caller opted out)."""
+        store = self._store
+        hwm_durable = bool(override) if override is not None else store.durable
+        if isinstance(store, GroupIdHighWaterStore) and hwm_durable:
+            return
+        if not (config.allow_volatile_store or config.allow_volatile_group_ids):
+            raise VolatileGroupIdError
+        logger.warning(
+            "group ids, and therefore link tags, can repeat after a restart (volatile ids "
+            "accepted by config); IB silently drops fills for a reused tag"
+        )
 
     # ------------------------------------------------------------------ public API
 

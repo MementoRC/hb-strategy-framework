@@ -23,6 +23,7 @@ from strategy_framework.protocols.lifecycle import ShutdownProtocol
 from strategy_framework.testing.fake_linked_venue import FakeEmulationVenue, Int32LinkIdCodec
 from tests.unit.linked_orders.builders import bracket_spec, oco_spec
 from tests.unit.linked_orders.manager_helpers import TARGET, SpyStore, make_manager
+from tests.unit.linked_orders.test_group_id_allocator import FakeAllocator
 
 if TYPE_CHECKING:
     from strategy_framework.testing.fake_linked_venue import ManualClock, StringLinkIdCodec
@@ -38,7 +39,15 @@ def test_disabled_config_raises(venue: FakeEmulationVenue, codec: StringLinkIdCo
 async def test_default_store_is_volatile_and_refused(
     venue: FakeEmulationVenue, codec: StringLinkIdCodec
 ) -> None:
-    manager = EmulatedLinkedOrderManager(venue, codec, ENABLED)
+    with pytest.raises(VolatileStoreError):
+        EmulatedLinkedOrderManager(venue, codec, ENABLED)
+    assert venue.call_log == []
+
+
+async def test_volatile_store_refused_at_placement_with_allocator(
+    venue: FakeEmulationVenue, codec: StringLinkIdCodec
+) -> None:
+    manager = EmulatedLinkedOrderManager(venue, codec, ENABLED, allocator=FakeAllocator())
     with pytest.raises(VolatileStoreError):
         await manager.place_oco(TARGET, oco_spec())
     assert venue.call_log == []
