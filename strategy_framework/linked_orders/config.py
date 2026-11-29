@@ -68,9 +68,10 @@ class LinkedOrderManagerConfig:
     allow_volatile_group_ids: bool = False
 
     def __post_init__(self) -> None:
-        if not isinstance(self.allow_volatile_group_ids, bool):
-            msg = "allow_volatile_group_ids must be a bool"
-            raise TypeError(msg)
+        for flag in ("allow_volatile_store", "allow_volatile_group_ids"):
+            if not isinstance(getattr(self, flag), bool):
+                msg = f"{flag} must be a bool"
+                raise TypeError(msg)
         if self.understated_fill_confirmations < 1:
             msg = "understated_fill_confirmations must be >= 1"
             raise ValueError(msg)

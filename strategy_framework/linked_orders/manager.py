@@ -210,6 +210,10 @@ class EmulatedLinkedOrderManager:
     `store.durable` for the id check, the flag still waives the id check only; both log a
     deprecation message at construction.
 
+    One manager per store: the high-water mark is read at construction and written on
+    allocation without cross-process locking, so two managers sharing one durable store can
+    derive the same ids. Multi-instance or multi-host uniqueness is the `allocator`'s job.
+
     Mode switching: allocator mode does not advance the high-water store. Switching a deployment
     from allocator mode back to the legacy id source is unsafe unless its id range is
     reconciled. Treat the cutover as one-way. Legacy and allocator managers must not run
@@ -233,8 +237,9 @@ class EmulatedLinkedOrderManager:
         self._codec = codec
         self._config = config
         self._store: LinkedGroupStore = store if store is not None else InMemoryLinkedGroupStore()
+        override = self._log_group_id_deprecations(config)
         if allocator is None:
-            self._check_group_id_source(config)
+            self._check_group_id_source(config, override)
         self._clock: ClockProtocol = clock if clock is not None else _SystemClock()
         self._bus = bus
         self._groups: dict[GroupId, _Group] = {}
@@ -250,20 +255,24 @@ class EmulatedLinkedOrderManager:
         if allocator is None:
             self._next_id = self._checked_lower_bound()
 
-    def _check_group_id_source(self, config: LinkedOrderManagerConfig) -> None:
-        """Fail closed unless group ids survive a restart (or the caller opted out)."""
-        store = self._store
-        override = getattr(store, "group_id_hwm_durable", None)
+    def _log_group_id_deprecations(self, config: LinkedOrderManagerConfig) -> object:
+        """Log deprecation messages (also in allocator mode); return the store override."""
+        override = getattr(self._store, "group_id_hwm_durable", None)
         if override is not None:
             logger.warning(
                 "store.group_id_hwm_durable is deprecated; store.durable now covers the "
                 "group-id high-water mark too (the attribute is still honoured as an override)"
             )
-        hwm_durable = bool(override) if override is not None else store.durable
         if config.allow_volatile_group_ids:
             logger.warning(
                 "config.allow_volatile_group_ids is deprecated; use allow_volatile_store=True"
             )
+        return override
+
+    def _check_group_id_source(self, config: LinkedOrderManagerConfig, override: object) -> None:
+        """Fail closed unless group ids survive a restart (or the caller opted out)."""
+        store = self._store
+        hwm_durable = bool(override) if override is not None else store.durable
         if isinstance(store, GroupIdHighWaterStore) and hwm_durable:
             return
         if not (config.allow_volatile_store or config.allow_volatile_group_ids):

@@ -169,6 +169,29 @@ def test_deprecated_flag_waives_id_check_and_logs_deprecation(
     assert len(_messages(caplog, "allow_volatile_group_ids is deprecated")) == 1
 
 
+def test_allocator_mode_still_logs_deprecations(
+    venue: FakeEmulationVenue, codec: StringLinkIdCodec, caplog: pytest.LogCaptureFixture
+) -> None:
+    store = PlainHwmStore()
+    store.group_id_hwm_durable = True
+    with caplog.at_level(logging.WARNING, logger=LOGGER):
+        _build(venue, codec, store=store, allocator=FakeAllocator(), allow_ids=True)
+    assert len(_messages(caplog, "group_id_hwm_durable is deprecated")) == 1
+    assert len(_messages(caplog, "allow_volatile_group_ids is deprecated")) == 1
+    assert not _messages(caplog, "can repeat after a restart")
+
+
+async def test_hwm_override_does_not_bypass_placement_gate(
+    venue: FakeEmulationVenue, codec: StringLinkIdCodec
+) -> None:
+    store = PlainHwmStore()
+    store.durable = False  # type: ignore[misc]
+    store.group_id_hwm_durable = True
+    manager = _build(venue, codec, store=store)
+    with pytest.raises(VolatileStoreError):
+        await manager.place_oco("BTC-USDT", oco_spec())
+
+
 async def test_deprecated_flag_does_not_bypass_placement_gate(
     venue: FakeEmulationVenue, codec: StringLinkIdCodec
 ) -> None:
