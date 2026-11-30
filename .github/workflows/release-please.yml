@@ -38,11 +38,9 @@ jobs:
         uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7  # v5.0.0
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
-          # Release PR upkeep runs against development (whatever the repo's
-          # default branch is); development reaches main by the usual promote
-          # PR. The tag/release run on main uses the promoted main commits so
-          # unpromoted development commits are never released.
-          target-branch: ${{ github.ref_name }}
+          # The hb-* release model keeps release-please targeting development;
+          # development reaches main by the usual promote PR.
+          target-branch: development
           # No release-type input: setting it makes the action ignore the
           # config file (extra-files, changelog-sections, pre-major bumps).
           config-file: .release-please-config.json
