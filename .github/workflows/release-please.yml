@@ -11,11 +11,15 @@ permissions:
   contents: read
 
 concurrency:
-  group: release-please
+  # Per-branch groups so a queued run on one branch cannot replace the pending
+  # run on the other (main creates the release, development upkeeps the PR).
+  group: release-please-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
   release-please:
+    # Manual dispatches on other branches must not publish or maintain PRs.
+    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/development'
     runs-on: ubuntu-latest
     # The repo default token is read-only. release-please needs write access to
     # push the release branch/tag (contents), open the release PR (pull-requests)
@@ -34,13 +38,20 @@ jobs:
         uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7  # v5.0.0
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
-          # Release PRs always target development, whatever the repo's
-          # default branch is; development reaches main by the usual promote PR.
+          # The hb-* release model keeps release-please targeting development;
+          # development reaches main by the usual promote PR.
           target-branch: development
           # No release-type input: setting it makes the action ignore the
           # config file (extra-files, changelog-sections, pre-major bumps).
           config-file: .release-please-config.json
           manifest-file: .release-please-manifest.json
+          # Split release-PR upkeep from tagging: a run on development only
+          # opens/updates the release PR; a run on main (the promote) creates
+          # the tag and GitHub release, so nothing is released before promotion.
+          # Each side is allowed only on its own ref, so a manual dispatch from
+          # any other ref does neither.
+          skip-github-release: ${{ github.ref != 'refs/heads/main' }}
+          skip-github-pull-request: ${{ github.ref != 'refs/heads/development' }}
 
       # A PR opened or updated with github.token starts no push/pull_request
       # workflows, so the required checks from ci.yml would never report.
