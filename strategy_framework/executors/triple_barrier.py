@@ -11,13 +11,14 @@ Mixin initialization:
 
 from __future__ import annotations
 
+import datetime  # noqa: TC003 - runtime-resolvable annotations
 from decimal import Decimal
-from typing import TYPE_CHECKING, override
+from typing import override
 
 from data_type_primitives.common import OrderType as CanonicalOrderType
 
 from strategy_framework.executors.base import ExecutorBase, ExecutorConfigBase, ExecutorState
-from strategy_framework.hb_compat import get_logger
+from strategy_framework.hb_compat import EventBusAdapter, get_logger  # noqa: TC001
 from strategy_framework.hb_compat.common import TradeType  # noqa: TC001
 from strategy_framework.mixins.executor.activation import ActivationBoundsMixin
 from strategy_framework.mixins.executor.order_tracking import OrderTrackingMixin
@@ -26,14 +27,8 @@ from strategy_framework.mixins.executor.trailing_stop import TrailingStopMixin
 from strategy_framework.primitives.enums import CloseType
 from strategy_framework.primitives.trailing_stop import TrailingStop  # noqa: TC001
 from strategy_framework.primitives.triple_barrier import TripleBarrierConfig  # noqa: TC001
-from strategy_framework.protocols.clock import utc_now
-
-if TYPE_CHECKING:
-    import datetime
-
-    from strategy_framework.hb_compat import EventBusAdapter
-    from strategy_framework.protocols.clock import ClockProtocol
-    from strategy_framework.protocols.market import MarketAccessProtocol
+from strategy_framework.protocols.clock import ClockProtocol, utc_now  # noqa: TC001
+from strategy_framework.protocols.market import MarketAccessProtocol  # noqa: TC001
 
 logger = get_logger(__name__)
 
@@ -220,7 +215,11 @@ class TripleBarrierExecutor(
 
     @override
     def tick(self, now: datetime.datetime) -> None:
-        """Check time-limit barrier. Called by Controller heartbeat or tests."""
+        """Check time-limit barrier. Called by Controller heartbeat or tests.
+
+        ``now`` must share a time base with ``_started_at``, i.e. be derived from
+        the executor's clock (``utc_now(executor.clock)``). It is used as given.
+        """
         if self._state != ExecutorState.ACTIVE:
             return
         tb = self.triple_barrier

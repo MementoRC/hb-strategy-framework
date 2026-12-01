@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
+import ast
 import datetime
-import re
 import time
 from decimal import Decimal
 from pathlib import Path
@@ -29,14 +29,18 @@ class TestSystemClock:
         assert isinstance(SystemClock(), ClockProtocol)
 
     def test_is_roughly_wall_time(self) -> None:
+        # Bracket with wall reads; generous slack tolerates NTP steps/jitter.
+        slack = 5 * NS
         before = time.time_ns()
         got = SystemClock().time_ns()
         after = time.time_ns()
-        assert before <= got <= after
+        assert before - slack <= got <= after + slack
 
-    def test_time_matches_time_ns(self) -> None:
+    def test_time_matches_time_ns(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(time, "time_ns", lambda: 1_700_000_000_123_456_789)
         clock = SystemClock()
-        assert abs(clock.time() - clock.time_ns() / 1e9) < 1.0
+        assert clock.time_ns() == 1_700_000_000_123_456_789
+        assert clock.time() == 1_700_000_000_123_456_789 / 1e9
 
 
 class TestMockClock:
@@ -111,6 +115,31 @@ class TestExecutorClock:
         rebuilt.tick(utc_now(clock))
         assert rebuilt.state == ExecutorState.CLOSED
 
+    def test_runtime_type_hints_resolve(self) -> None:
+        import typing
+
+        hints = typing.get_type_hints(TripleBarrierExecutor.__init__)
+        assert "clock" in hints
+        assert typing.get_type_hints(TripleBarrierExecutor.tick)["now"] is datetime.datetime
+
+    def test_tick_uses_caller_now_against_clock_based_start(self) -> None:
+        """A wall-clock ``now`` against a mock-clock start is a mixed time base.
+
+        Elapsed is measured from the executor-clock ``_started_at``; callers must pass
+        ``utc_now(executor.clock)``. A real wall ``now`` here would be decades past the
+        1970-based start and close immediately, so this pins the contract.
+        """
+        ex, market = make_tb_executor(time_limit_s=60)
+        clock = MockClock(1_000 * NS)
+        rebuilt = TripleBarrierExecutor(market=market, config=ex._config, clock=clock)
+        rebuilt.start()
+        started = rebuilt._started_at
+        assert started is not None
+        rebuilt.tick(started + datetime.timedelta(seconds=59))
+        assert rebuilt.state == ExecutorState.ACTIVE
+        rebuilt.tick(datetime.datetime.now(datetime.UTC))  # mismatched base
+        assert rebuilt.state == ExecutorState.CLOSED
+
 
 class TestLinkedManagerClock:
     @staticmethod
@@ -136,24 +165,75 @@ class TestLinkedManagerClock:
         assert isinstance(self._build()._clock, SystemClock)
 
 
-_WALL_CLOCK_PATTERNS = [
-    r"time\.time\(",
-    r"time\.time_ns\(",
-    r"time\.monotonic\(",
-    r"datetime\.(datetime\.)?now\(",
-    r"datetime\.(datetime\.)?utcnow\(",
-]
+_WALL_CLOCK_CALLS = frozenset(
+    {
+        "time.time",
+        "time.time_ns",
+        "time.monotonic",
+        "datetime.datetime.now",
+        "datetime.datetime.utcnow",
+    }
+)
+
+
+def _wall_clock_calls(source: str) -> list[tuple[int, str]]:
+    """Return (lineno, dotted name) of wall-clock calls, resolving import aliases."""
+    tree = ast.parse(source)
+    aliases: dict[str, str] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for a in node.names:
+                root_name = a.name.split(".")[0]
+                aliases[a.asname or root_name] = a.name if a.asname else root_name
+        elif isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
+            for a in node.names:
+                aliases[a.asname or a.name] = f"{node.module}.{a.name}"
+    found: list[tuple[int, str]] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        parts: list[str] = []
+        func: ast.expr = node.func
+        while isinstance(func, ast.Attribute):
+            parts.append(func.attr)
+            func = func.value
+        if not isinstance(func, ast.Name):
+            continue
+        parts.append(aliases.get(func.id, func.id))
+        dotted = ".".join(reversed(parts))
+        if dotted in _WALL_CLOCK_CALLS:
+            found.append((node.lineno, dotted))
+    return found
+
+
+class TestWallClockGuardDetector:
+    @pytest.mark.parametrize(
+        "src",
+        [
+            "import time\ntime.time()",
+            "import time as t\nt.monotonic()",
+            "from time import time\ntime()",
+            "from time import time_ns as tn\ntn()",
+            "import datetime\ndatetime.datetime.now()",
+            "import datetime as dt\ndt.datetime.utcnow()",
+            "from datetime import datetime\ndatetime.now()",
+            "from datetime import datetime as D\nD.utcnow()",
+        ],
+    )
+    def test_detects(self, src: str) -> None:
+        assert len(_wall_clock_calls(src)) == 1
+
+    def test_ignores_unrelated(self) -> None:
+        assert not _wall_clock_calls("import time\ntime.sleep(1)\nx.time()")
 
 
 def test_no_direct_wall_clock_reads() -> None:
     root = Path(strategy_framework.__file__).parent
     allowed = root / "protocols" / "clock.py"
-    regexes = [re.compile(p) for p in _WALL_CLOCK_PATTERNS]
     offenders: list[str] = []
     for path in sorted(root.rglob("*.py")):
         if path == allowed:
             continue
-        for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
-            if any(rx.search(line) for rx in regexes):
-                offenders.append(f"{path.relative_to(root.parent)}:{lineno}: {line.strip()}")
+        for lineno, name in _wall_clock_calls(path.read_text(encoding="utf-8")):
+            offenders.append(f"{path.relative_to(root.parent)}:{lineno}: {name}()")
     assert not offenders, "direct wall-clock reads found:\n" + "\n".join(offenders)
