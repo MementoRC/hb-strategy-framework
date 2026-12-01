@@ -1,5 +1,6 @@
 """Protocols: pure Protocol contracts for hb-strategy-framework."""
 
+from strategy_framework.protocols.clock import ClockProtocol, SystemClock, utc_now
 from strategy_framework.protocols.composites import (
     BarrierControlProtocol,
     OrderTrackingProtocol,
@@ -29,6 +30,7 @@ __all__ = [
     "BarrierControlProtocol",
     "BarrierProtocol",
     "CancelOrderSignature",
+    "ClockProtocol",
     "ConfigProtocol",
     "ControllerProtocol",
     "EventBusProtocol",
@@ -41,8 +43,10 @@ __all__ = [
     "PnLProtocol",
     "RetryProtocol",
     "ShutdownProtocol",
+    "SystemClock",
     "MarketDataProtocol",
     "TrackedOrderProtocol",
     "TradingRulesProtocol",
     "UpdatableConfigProtocol",
+    "utc_now",
 ]

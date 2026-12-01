@@ -11,7 +11,6 @@ Mixin initialization:
 
 from __future__ import annotations
 
-import datetime
 from decimal import Decimal
 from typing import TYPE_CHECKING, override
 
@@ -27,9 +26,13 @@ from strategy_framework.mixins.executor.trailing_stop import TrailingStopMixin
 from strategy_framework.primitives.enums import CloseType
 from strategy_framework.primitives.trailing_stop import TrailingStop  # noqa: TC001
 from strategy_framework.primitives.triple_barrier import TripleBarrierConfig  # noqa: TC001
+from strategy_framework.protocols.clock import utc_now
 
 if TYPE_CHECKING:
+    import datetime
+
     from strategy_framework.hb_compat import EventBusAdapter
+    from strategy_framework.protocols.clock import ClockProtocol
     from strategy_framework.protocols.market import MarketAccessProtocol
 
 logger = get_logger(__name__)
@@ -70,8 +73,9 @@ class TripleBarrierExecutor(
         market: MarketAccessProtocol,
         config: TripleBarrierExecutorConfig,
         bus: EventBusAdapter | None = None,
+        clock: ClockProtocol | None = None,
     ) -> None:
-        super().__init__(market=market, config=config, bus=bus)
+        super().__init__(market=market, config=config, bus=bus, clock=clock)
         self._config: TripleBarrierExecutorConfig  # narrow type for mypy
         # PNL host state
         self._entry_price_filled: Decimal = Decimal("0")
@@ -137,7 +141,7 @@ class TripleBarrierExecutor(
     def elapsed_seconds(self) -> float:
         if self._started_at is None:
             return 0.0
-        now = datetime.datetime.now(datetime.UTC)
+        now = utc_now(self._clock)
         return (now - self._started_at).total_seconds()
 
     # ------------------------------------------------------------------
@@ -156,7 +160,7 @@ class TripleBarrierExecutor(
             # Revert state — executor will activate on a future price update
             self._state = ExecutorState.IDLE
             return
-        self._started_at = datetime.datetime.now(datetime.UTC)
+        self._started_at = utc_now(self._clock)
         self._close_price = self._config.entry_price  # initial close = entry target
         self._place_entry_order()
 
@@ -170,7 +174,7 @@ class TripleBarrierExecutor(
         if self._state == ExecutorState.IDLE:
             if self.is_within_activation_bounds(price):  # type: ignore[misc]
                 self._state = ExecutorState.ACTIVE
-                self._started_at = datetime.datetime.now(datetime.UTC)
+                self._started_at = utc_now(self._clock)
                 self._close_price = self._config.entry_price
                 self._place_entry_order()
             return

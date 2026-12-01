@@ -32,7 +32,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import time
 from collections import deque
 from dataclasses import dataclass, field, replace
 from decimal import Decimal
@@ -102,6 +101,7 @@ from strategy_framework.linked_orders.types import (
     LegStatus,
     LinkedCancelOutcome,
 )
+from strategy_framework.protocols.clock import SystemClock
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -137,11 +137,6 @@ _PLACEABLE_STATUSES = frozenset({LegStatus.PENDING_CREATE, LegStatus.UNKNOWN})
 _IoAction = CancelLeg | GetLeg
 
 _GROUP_ID_EPOCH = 1_767_225_600  # 2026-01-01T00:00:00Z: origin of the time-derived id floor
-
-
-class _SystemClock:
-    def time(self) -> float:
-        return time.time()
 
 
 @dataclass
@@ -240,7 +235,7 @@ class EmulatedLinkedOrderManager:
         override = self._log_group_id_deprecations(config)
         if allocator is None:
             self._check_group_id_source(config, override)
-        self._clock: ClockProtocol = clock if clock is not None else _SystemClock()
+        self._clock: ClockProtocol = clock if clock is not None else SystemClock()
         self._bus = bus
         self._groups: dict[GroupId, _Group] = {}
         self._by_cid: dict[str, GroupId] = {}
