@@ -155,6 +155,8 @@ class GroupIdAllocator(Protocol):
 
 @runtime_checkable
 class ClockProtocol(Protocol):
+    """Time-only clock. Every `strategy_framework.protocols.ClockProtocol` also satisfies it."""
+
     def time(self) -> float:
         """Epoch seconds, same unit as `OrderUpdate.update_timestamp`."""
         ...

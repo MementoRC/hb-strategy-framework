@@ -57,6 +57,7 @@ from strategy_framework.primitives import (
 )
 
 # Protocols
+from strategy_framework.protocols.clock import ClockProtocol, SystemClock, utc_now
 from strategy_framework.protocols.composites import (
     ActivationBoundsProtocol,
     BarrierControlProtocol,
@@ -123,6 +124,7 @@ __all__ = [
     # Protocols
     "ActivationBoundsProtocol",
     "BarrierControlProtocol",
+    "ClockProtocol",
     "ConfigProtocol",
     "ControllerProtocol",
     "ExecutorProtocol",
@@ -137,7 +139,9 @@ __all__ = [
     "OrchestratorProtocol",
     "TrackedOrderProtocol",
     "TradingRulesProtocol",
+    "SystemClock",
     "UpdatableConfigProtocol",
+    "utc_now",
     # Config
     "StrategyConfigBase",
 ]
