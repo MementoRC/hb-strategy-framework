@@ -64,15 +64,29 @@ class MarketDataStreamView:
         self._books: dict[_Key, _Book] = {}
         self._quotes: dict[_Key, QuoteRecord] = {}
         self._last_trades: dict[_Key, TradeRecord] = {}
+        self._high_water: dict[tuple[_Key, str], tuple[int, int]] = {}
+
+    def _is_late(self, key: _Key, record: object) -> bool:
+        """True if an older (recv_ts_ns, seq) than one already applied for this key/channel."""
+        kind = getattr(record, "kind", "")
+        channel = "book" if kind in _BOOK_KINDS else kind
+        order = (getattr(record, "recv_ts_ns", 0), getattr(record, "seq", 0))
+        last = self._high_water.get((key, channel))
+        if last is not None and order < last:
+            return True
+        self._high_water[(key, channel)] = order
+        return False
 
     def apply(
         self, record: QuoteRecord | BookSnapshotRecord | BookDeltaRecord | TradeRecord | TapeGap
     ) -> None:
-        """Apply one stream item."""
+        """Apply one stream item; records older than the last applied one are dropped."""
         if isinstance(record, TapeGap):
             self._on_gap(record)
             return
         key = (record.venue, record.trading_pair)
+        if self._is_late(key, record):
+            return
         if isinstance(record, BookSnapshotRecord):
             book = _Book(ts_ns=record.recv_ts_ns)
             _apply_levels(book.bids, record.bids)
@@ -95,10 +109,29 @@ class MarketDataStreamView:
         stream: AsyncIterator[
             QuoteRecord | BookSnapshotRecord | BookDeltaRecord | TradeRecord | TapeGap
         ],
+        *,
+        invalidate_on_end: bool = False,
     ) -> None:
-        """Apply every item of ``stream`` until it ends."""
-        async for item in stream:
-            self.apply(item)
+        """Apply every item of ``stream`` until it ends.
+
+        With ``invalidate_on_end`` every key seen on this stream is marked stale when it ends
+        (or fails), so a dead feed cannot leave frozen prices behind.
+        """
+        seen: set[_Key] = set()
+        try:
+            async for item in stream:
+                seen.add((item.venue, item.trading_pair))
+                self.apply(item)
+        finally:
+            if invalidate_on_end:
+                for venue, pair in seen:
+                    self.invalidate(venue, pair)
+
+    def invalidate(self, venue: str, trading_pair: str) -> None:
+        """Mark the book and L1 quote of a key stale until fresh data arrives."""
+        key = (venue, trading_pair)
+        self._books.pop(key, None)
+        self._quotes.pop(key, None)
 
     def _on_gap(self, gap: TapeGap) -> None:
         key = (gap.venue, gap.trading_pair)
@@ -122,6 +155,8 @@ class MarketDataStreamView:
             if bid is not None and ask is not None:
                 return bid[0], bid[1], ask[0], ask[1]
         quote = self._quotes.get(key)
+        if quote is not None and book is not None and quote.recv_ts_ns < book.ts_ns:
+            quote = None  # the book is newer: an older cached quote would be stale
         if quote is not None and quote.bid_size > 0 and quote.ask_size > 0:
             return quote.bid_price, quote.bid_size, quote.ask_price, quote.ask_size
         raise StaleMarketDataError(f"no valid top of book for {venue}/{trading_pair}")

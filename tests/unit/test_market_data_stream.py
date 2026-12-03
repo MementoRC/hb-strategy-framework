@@ -217,9 +217,68 @@ class TestTapeStream:
         clock = MockClock()
         items: list[Any] = [base_snapshot(), quote(1, 120, "1", "1", "2", "1"), gap("trade", 130)]
         assert [i async for i in TapeStream(items, clock).trades(P)] == [items[2]]
-        assert clock.time_ns() == 0
+        assert clock.time_ns() == 130  # only the gap (at 130) advanced the clock
         assert len([i async for i in TapeStream(items, clock).quotes(P)]) == 1
         assert [i async for i in TapeStream(items, clock).book("ETH-USDT")] == []
+
+
+class TestReviewRegressions:
+    def test_late_record_does_not_overwrite_newer_data(self) -> None:
+        view = MarketDataStreamView()
+        view.apply(quote(5, 500, "10", "1", "12", "1"))
+        view.apply(quote(2, 200, "1", "1", "3", "1"))  # delayed
+        assert view.mid(V, P) == Decimal(11)
+        view.apply(snap(7, 700, [("20", "1")], [("22", "1")]))
+        view.apply(snap(3, 300, [("1", "1")], [("3", "1")]))  # delayed
+        view.apply(delta(4, 400, bids=[("20", "9")]))  # delayed
+        assert view.mid(V, P) == Decimal(21)
+        assert view.order_book_snapshot(V, P).bids[0].quantity == Decimal(1)
+
+    async def test_invalidate_on_end_marks_keys_stale(self) -> None:
+        view = MarketDataStreamView()
+        await view.consume(TapeStream([base_snapshot()], MockClock()).book(P))
+        assert view.mid(V, P) == Decimal(100)
+        await view.consume(
+            TapeStream([snap(2, 200, [("5", "1")], [("7", "1")])], MockClock()).book(P),
+            invalidate_on_end=True,
+        )
+        with pytest.raises(StaleMarketDataError):
+            view.mid(V, P)
+
+    def test_empty_book_side_ignores_older_quote(self) -> None:
+        view = MarketDataStreamView()
+        view.apply(quote(1, 50, "1", "1", "3", "1"))
+        view.apply(snap(2, 100, [("99", "1")], [("101", "1")]))
+        view.apply(delta(3, 200, asks=[("101", "0")]))
+        with pytest.raises(StaleMarketDataError):
+            view.mid(V, P)
+
+    def test_empty_book_side_uses_newer_quote(self) -> None:
+        view = MarketDataStreamView()
+        view.apply(snap(2, 100, [("99", "1")], [("101", "1")]))
+        view.apply(delta(3, 200, asks=[("101", "0")]))
+        view.apply(quote(4, 300, "10", "1", "12", "1"))
+        assert view.mid(V, P) == Decimal(11)
+
+    async def test_gap_advances_clock(self) -> None:
+        clock = MockClock()
+        items: list[Any] = [base_snapshot(), gap("book_delta", 400), delta(5, 400)]
+        out = []
+        async for i in TapeStream(items, clock).book(P):
+            out.append((type(i).__name__, clock.time_ns()))
+        assert out[1] == ("TapeGap", 400)
+
+    async def test_interleaved_channels_do_not_abort(self) -> None:
+        clock = MockClock()
+        items: list[Any] = [
+            base_snapshot(),
+            quote(1, 300, "1", "1", "2", "1"),
+            delta(2, 200, bids=[("99", "1")]),
+        ]
+        stream = TapeStream(items, clock)
+        assert len([q async for q in stream.quotes(P)]) == 1
+        assert len([b async for b in stream.book(P)]) == 2
+        assert clock.time_ns() == 300
 
 
 class TestContractValidated:

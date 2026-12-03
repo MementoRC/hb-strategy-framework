@@ -25,7 +25,7 @@ class TapeStream:
     """Test double (not a reader): yields the given records and gaps, in list order.
 
     Before each record is yielded the clock is set to its ``recv_ts_ns`` (once per record).
-    Gaps are yielded as-is and leave the clock untouched.
+    Gaps advance the clock to their ``recv_ts_ns``. The clock only moves forward.
     """
 
     def __init__(
@@ -42,10 +42,16 @@ class TapeStream:
                 continue
             if isinstance(item, TapeGap):
                 if item.record_kind in kinds:
+                    self._advance(item.recv_ts_ns)
                     yield item
             elif item.kind in kinds:
-                self._clock.set_ns(item.recv_ts_ns)
+                self._advance(item.recv_ts_ns)
                 yield item
+
+    def _advance(self, ts_ns: int) -> None:
+        """Move the shared clock forward only (channels may interleave out of order)."""
+        if ts_ns > self._clock.time_ns():
+            self._clock.set_ns(ts_ns)
 
     def quotes(self, trading_pair: str) -> AsyncIterator[QuoteRecord | TapeGap]:
         return self._emit(trading_pair, frozenset({"quote"}))
