@@ -9,8 +9,9 @@ description = "Strategy composition framework for Hummingbot — protocol-typed 
 requires-python = ">=3.12"
 license = {text = "Apache-2.0"}
 dependencies = [
-    # supported range: hb-data-type-primitives >=0.13,<0.14 (a git ref cannot express a range)
-    "hb-data-type-primitives @ git+https://github.com/MementoRC/hb-data-type-primitives.git@v0.13.0",
+    # supported range: hb-data-type-primitives >=0.13.3,<0.14 (a git ref cannot express a range)
+    # INTERIM: swap to @v0.13.3 before merge (SF#121)
+    "hb-data-type-primitives @ git+https://github.com/MementoRC/hb-data-type-primitives.git@170be06799575b77b71b31b44d527a7a4a5ca574",
     "hb-event-bus @ git+https://github.com/MementoRC/hb-event-bus.git@v0.2.0",
     "hb-logger @ git+https://github.com/MementoRC/hb-logger.git@v0.2.0",
     "pandas-ta>=0.4.71b0",
