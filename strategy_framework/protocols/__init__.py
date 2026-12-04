@@ -22,6 +22,7 @@ from strategy_framework.protocols.market import (
     PlaceOrderSignature,
 )
 from strategy_framework.protocols.market_data import MarketDataProtocol
+from strategy_framework.protocols.market_data_stream import MarketDataStreamProtocol
 from strategy_framework.protocols.orchestrator import OrchestratorProtocol
 from strategy_framework.protocols.order import TrackedOrderProtocol
 from strategy_framework.protocols.trading_rules import TradingRulesProtocol
@@ -45,6 +46,7 @@ __all__ = [
     "ShutdownProtocol",
     "SystemClock",
     "MarketDataProtocol",
+    "MarketDataStreamProtocol",
     "TrackedOrderProtocol",
     "TradingRulesProtocol",
     "UpdatableConfigProtocol",
