@@ -103,6 +103,21 @@ async def test_degraded_bracket_with_filled_entry_places_remaining_exits_on_rest
     assert len(venue.calls("place_leg")) == 3
 
 
+async def test_live_entry_fill_while_degraded_places_the_exits_without_restart(
+    manager: EmulatedLinkedOrderManager, venue: FakeEmulationVenue
+) -> None:
+    """F9: DEGRADED blocks new entries, never the protective exits of a filled entry."""
+    await manager.place_bracket(TARGET, bracket_spec())
+    group = manager._groups[1]  # noqa: SLF001
+    group.record = replace(
+        group.record, state=S.DEGRADED, degraded_reasons=frozenset({R.LINK_BROKEN})
+    )
+    venue.fill("fake-1", 2)
+    await manager.on_order_update(venue.update("fake-1", OrderState.FILLED))
+    assert len(venue.calls("place_leg")) == 3
+    assert len(record(manager).legs) == 3
+
+
 def test_degrading_while_entry_working_does_not_seal_the_exits() -> None:
     """F9: a later entry fill must still be able to get its exits."""
     sim = Sim(bracket_spec()).place(0)

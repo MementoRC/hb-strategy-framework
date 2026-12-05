@@ -610,9 +610,17 @@ class EmulatedLinkedOrderManager:
         for leg in trans.record.legs:
             if leg.client_order_id is not None:
                 self._by_cid[leg.client_order_id] = trans.record.group_id
-        if prev_state is not GroupState.EXITS_PLACING and trans.record.state is (
+        entered_exits = prev_state is not GroupState.EXITS_PLACING and trans.record.state is (
             GroupState.EXITS_PLACING
-        ):
+        )
+        # DEGRADED never blocks protective exits: drive them once the entry fill is confirmed
+        degraded_exits = (
+            trans.record.state is GroupState.DEGRADED
+            and can_place(trans.record)
+            and not can_place(prev)
+            and len(trans.record.legs) < leg_count(trans.record)
+        )
+        if entered_exits or degraded_exits:
             group.drive_pending = True
         return io
 
