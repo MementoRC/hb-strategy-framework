@@ -67,6 +67,7 @@ from strategy_framework.linked_orders.state import (
     FillIntake,
     GetLeg,
     Persist,
+    adopt_leg,
     adopted_cid,
     apply_cancel_outcome,
     apply_fill,
@@ -91,6 +92,7 @@ from strategy_framework.linked_orders.state import (
     residual_filled,
     resume,
     tick,
+    unseal,
     withdraw_cancel,
 )
 from strategy_framework.linked_orders.store import InMemoryLinkedGroupStore
@@ -347,7 +349,11 @@ class EmulatedLinkedOrderManager:
             if index is None or not self._intake.accept(fill, group.record.legs[index].filled):
                 return
             trans = apply_fill(group.record, fill, self._now(), closed=group.closed)
-            io = self._commit(group, trans)
+            try:
+                io = self._commit(group, trans)
+            except BaseException:
+                self._intake.forget(fill)  # not persisted: the venue's re-send must be accepted
+                raise
         await self._after(group, io)
 
     async def tick(self) -> None:
@@ -568,6 +574,7 @@ class EmulatedLinkedOrderManager:
         cid = reply.client_order_id if isinstance(reply, OrderOutcomeUnknownError) else reply
         if cid is None:  # lost reply with no id: stays PENDING_CREATE until a tag lookup
             return []
+        saved_buffer = self._buffer
         replay = self._take_buffered(cid)
         make = leg_unknown if unknown else leg_placed
         trans = make(
@@ -579,32 +586,43 @@ class EmulatedLinkedOrderManager:
             replay=replay,
             confirmations=self._config.understated_fill_confirmations,
         )
-        return self._commit(group, trans)
+        try:
+            return self._commit(group, trans)
+        except BaseException:
+            self._restore_replay(saved_buffer, replay)  # not persisted: keep them for later
+            raise
+
+    def _restore_replay(
+        self, saved_buffer: deque[_Buffered], replay: list[OrderState | LegFill]
+    ) -> None:
+        self._buffer = saved_buffer
+        for item in replay:
+            if isinstance(item, LegFill):
+                self._intake.forget(item)
 
     # ------------------------------------------------------------------ action execution
 
     def _commit(self, group: _Group, trans: Transition) -> list[_IoAction]:
-        """Adopt a transition (call under the group lock): persist, emit, collect venue I/O."""
+        """Adopt a transition (call under the group lock): persist, emit, collect venue I/O.
+
+        Memory follows the store: a failed save or delete leaves the previous record in place;
+        once it succeeded the new record stays, whatever the emitters do afterwards.
+        """
         prev = group.record
         prev_state = prev.state
         group.record = trans.record
-        io: list[_IoAction] = []
         reopened = False
         for act in trans.actions:
-            if isinstance(act, Persist):
-                try:
+            try:
+                if isinstance(act, Persist):
                     self._store.save(durable(trans.record))
-                except BaseException:
-                    group.record = prev  # not persisted: do not adopt, keep the queued cancels
-                    raise
-                reopened = group.closed
-            elif isinstance(act, Delete):
-                self._store.delete(trans.record.group_id)
-                group.closed, group.closed_at = True, self._now()
-            elif isinstance(act, Emit):
-                self._emit(act.event)
-            elif isinstance(act, (CancelLeg, GetLeg)):
-                io.append(act)
+                    reopened = group.closed
+                elif isinstance(act, Delete):
+                    self._store.delete(trans.record.group_id)
+                    group.closed, group.closed_at = True, self._now()
+            except BaseException:
+                group.record = prev  # not persisted: do not adopt, keep the queued cancels
+                raise
         if reopened:
             group.closed = False
         for leg in trans.record.legs:
@@ -622,22 +640,52 @@ class EmulatedLinkedOrderManager:
         )
         if entered_exits or degraded_exits:
             group.drive_pending = True
+        io: list[_IoAction] = []
+        for act in trans.actions:
+            if isinstance(act, Emit):
+                self._emit(act.event)
+            elif isinstance(act, (CancelLeg, GetLeg)):
+                io.append(act)
         return io
 
     async def _after(self, group: _Group, io: list[_IoAction]) -> None:
         await self._exec(group, io)
         if group.drive_pending and not group.driving:
             group.drive_pending = False
-            await self._drive(group)
+            try:
+                await self._drive(group)
+            except BaseException:
+                group.drive_pending = True  # legs are still missing: the next tick drives again
+                raise
 
     async def _exec(self, group: _Group, io: list[_IoAction]) -> None:
         queue = deque(io)
-        while queue:
-            act = queue.popleft()
-            if isinstance(act, CancelLeg):
-                queue.extend(await self._do_cancel(group, act.leg_index))
-            else:
-                queue.extend(await self._do_get(group, act.leg_index))
+        current: _IoAction | None = None
+        try:
+            while queue:
+                current = queue.popleft()
+                if isinstance(current, CancelLeg):
+                    queue.extend(await self._do_cancel(group, current.leg_index))
+                else:
+                    queue.extend(await self._do_get(group, current.leg_index))
+        except BaseException:
+            self._release_cancels(group, [current, *queue])
+            raise
+
+    @staticmethod
+    def _release_cancels(group: _Group, acts: list[_IoAction | None]) -> None:
+        """Unsent (or unanswered) cancels must not keep a durable `cancel_requested`.
+
+        Nothing would act on them again; cleared, the next tick dispatches them anew.
+        """
+        legs = list(group.record.legs)
+        for act in acts:
+            if not isinstance(act, CancelLeg):
+                continue
+            pending = legs[act.leg_index]
+            if pending.cancel_outcome is None and not is_terminal(pending):
+                legs[act.leg_index] = replace(pending, cancel_requested=False)
+        group.record = replace(group.record, legs=tuple(legs))
 
     async def _do_cancel(self, group: _Group, index: int) -> list[_IoAction]:
         async with group.lock:
@@ -703,12 +751,10 @@ class EmulatedLinkedOrderManager:
                 )
                 return self._commit(group, trans)
             except BaseException:
-                # The adoption did not persist: keep the buffered reports for a later replay.
-                group.record = rec
-                self._buffer = saved_buffer
-                for item in replay:
-                    if isinstance(item, LegFill):
-                        self._intake.forget(item)
+                # Only an adoption that did not persist is undone (`_commit` already restored
+                # the record): keep the buffered reports for a later replay.
+                if group.record is rec:
+                    self._restore_replay(saved_buffer, replay)
                 raise
 
     @staticmethod
@@ -797,6 +843,7 @@ class EmulatedLinkedOrderManager:
     def _load(self, record: GroupRecord, now: float) -> _Group:
         """Adopt a stored record; every leg that reached (or may have reached) the venue is
         unresolved until the venue answers, which defers any cancel until all are reconciled."""
+        record = unseal(record)
         legs = tuple(
             replace(
                 leg,
@@ -976,6 +1023,13 @@ class EmulatedLinkedOrderManager:
         if leg is not None and self._leg_matches(leg, snap):
             if leg.client_order_id is None and leg.status in _PLACEABLE_STATUSES:
                 await self._exec(group, await self._apply_snapshot(group, index, snap))
+            return
+        if leg is None and snap.link_tag is not None and index == len(rec.legs):
+            # a live order already holds the next slot: record it, never resubmit its tag
+            async with group.lock:
+                io = self._commit(group, adopt_leg(group.record, index, snap.link_tag, self._now()))
+            await self._exec(group, io)
+            await self._exec(group, await self._apply_snapshot(group, index, snap))
             return
         async with group.lock:
             trans = mark_link_broken(
