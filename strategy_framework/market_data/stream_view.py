@@ -137,6 +137,7 @@ class MarketDataStreamView:
         key = (gap.venue, gap.trading_pair)
         if gap.record_kind in _BOOK_KINDS:
             self._books.pop(key, None)
+            self._quotes.pop(key, None)  # else mid would fall back to an older quote
         elif gap.record_kind == "quote":
             self._quotes.pop(key, None)
 

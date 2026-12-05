@@ -153,6 +153,14 @@ class TestStreamView:
         with pytest.raises(StaleMarketDataError):
             view.mid(V, "ETH-USDT")
 
+    def test_book_gap_does_not_fall_back_to_an_older_quote(self) -> None:
+        view = MarketDataStreamView()
+        view.apply(quote(1, 50, "1", "1", "3", "1"))
+        view.apply(snap(2, 100, [("99", "1")], [("101", "1")]))
+        view.apply(gap("book_delta", 150))
+        with pytest.raises(StaleMarketDataError):
+            view.mid(V, P)
+
     def test_quote_is_l1_source_when_no_book(self) -> None:
         view = MarketDataStreamView()
         view.apply(quote(1, 1, "10", "1", "12", "3"))
