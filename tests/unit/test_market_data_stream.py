@@ -153,6 +153,14 @@ class TestStreamView:
         with pytest.raises(StaleMarketDataError):
             view.mid(V, "ETH-USDT")
 
+    def test_book_gap_does_not_fall_back_to_an_older_quote(self) -> None:
+        view = MarketDataStreamView()
+        view.apply(quote(1, 50, "1", "1", "3", "1"))
+        view.apply(snap(2, 100, [("99", "1")], [("101", "1")]))
+        view.apply(gap("book_delta", 150))
+        with pytest.raises(StaleMarketDataError):
+            view.mid(V, P)
+
     def test_quote_is_l1_source_when_no_book(self) -> None:
         view = MarketDataStreamView()
         view.apply(quote(1, 1, "10", "1", "12", "3"))
@@ -233,6 +241,16 @@ class TestReviewRegressions:
         view.apply(delta(4, 400, bids=[("20", "9")]))  # delayed
         assert view.mid(V, P) == Decimal(21)
         assert view.order_book_snapshot(V, P).bids[0].quantity == Decimal(1)
+
+    def test_delayed_quote_older_than_a_book_gap_is_rejected(self) -> None:
+        view = MarketDataStreamView()
+        view.apply(base_snapshot())  # book at ts 100
+        view.apply(gap("book_delta", 150))
+        view.apply(quote(9, 75, "1", "1", "3", "1"))  # pre-gap quote arriving late
+        with pytest.raises(StaleMarketDataError):
+            view.mid(V, P)
+        view.apply(quote(10, 200, "10", "1", "12", "1"))
+        assert view.mid(V, P) == Decimal(11)
 
     async def test_invalidate_on_end_marks_keys_stale(self) -> None:
         view = MarketDataStreamView()

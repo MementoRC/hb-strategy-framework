@@ -106,12 +106,19 @@ class LinkedGroupStore(Protocol):
     def durable(self) -> bool: ...
 
     def save(self, record: GroupRecord) -> None:
-        """Upsert; must be durable before returning."""
+        """Upsert; must be durable before returning.
+
+        All-or-nothing: if this raises, the previous record must still be the stored one. The
+        manager keeps its previous in-memory record on a raise, so a store that applied the
+        write and then raised would be ahead of memory.
+        """
         ...
 
     def load_all(self) -> Sequence[GroupRecord]: ...
 
-    def delete(self, group_id: GroupId) -> None: ...
+    def delete(self, group_id: GroupId) -> None:
+        """Remove the record; all-or-nothing like `save`."""
+        ...
 
 
 @runtime_checkable
