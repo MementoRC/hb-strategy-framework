@@ -65,6 +65,7 @@ class MarketDataStreamView:
         self._quotes: dict[_Key, QuoteRecord] = {}
         self._last_trades: dict[_Key, TradeRecord] = {}
         self._high_water: dict[tuple[_Key, str], tuple[int, int]] = {}
+        self._quote_floor: dict[_Key, int] = {}  # quotes older than a gap / the book are stale
 
     def _is_late(self, key: _Key, record: object) -> bool:
         """True if an older (recv_ts_ns, seq) than one already applied for this key/channel."""
@@ -85,6 +86,8 @@ class MarketDataStreamView:
             self._on_gap(record)
             return
         key = (record.venue, record.trading_pair)
+        if isinstance(record, QuoteRecord) and record.recv_ts_ns < self._quote_floor.get(key, 0):
+            return  # a pre-gap quote arriving late must not revive the invalidated L1
         if self._is_late(key, record):
             return
         if isinstance(record, BookSnapshotRecord):
@@ -136,10 +139,13 @@ class MarketDataStreamView:
     def _on_gap(self, gap: TapeGap) -> None:
         key = (gap.venue, gap.trading_pair)
         if gap.record_kind in _BOOK_KINDS:
-            self._books.pop(key, None)
+            book = self._books.pop(key, None)
             self._quotes.pop(key, None)  # else mid would fall back to an older quote
+            floor = max(gap.recv_ts_ns, book.ts_ns if book is not None else 0)
+            self._quote_floor[key] = max(self._quote_floor.get(key, 0), floor)
         elif gap.record_kind == "quote":
             self._quotes.pop(key, None)
+            self._quote_floor[key] = max(self._quote_floor.get(key, 0), gap.recv_ts_ns)
 
     def is_book_valid(self, venue: str, trading_pair: str) -> bool:
         return (venue, trading_pair) in self._books

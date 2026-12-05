@@ -242,6 +242,16 @@ class TestReviewRegressions:
         assert view.mid(V, P) == Decimal(21)
         assert view.order_book_snapshot(V, P).bids[0].quantity == Decimal(1)
 
+    def test_delayed_quote_older_than_a_book_gap_is_rejected(self) -> None:
+        view = MarketDataStreamView()
+        view.apply(base_snapshot())  # book at ts 100
+        view.apply(gap("book_delta", 150))
+        view.apply(quote(9, 75, "1", "1", "3", "1"))  # pre-gap quote arriving late
+        with pytest.raises(StaleMarketDataError):
+            view.mid(V, P)
+        view.apply(quote(10, 200, "10", "1", "12", "1"))
+        assert view.mid(V, P) == Decimal(11)
+
     async def test_invalidate_on_end_marks_keys_stale(self) -> None:
         view = MarketDataStreamView()
         await view.consume(TapeStream([base_snapshot()], MockClock()).book(P))
