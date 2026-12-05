@@ -585,13 +585,18 @@ class EmulatedLinkedOrderManager:
 
     def _commit(self, group: _Group, trans: Transition) -> list[_IoAction]:
         """Adopt a transition (call under the group lock): persist, emit, collect venue I/O."""
-        prev_state = group.record.state
+        prev = group.record
+        prev_state = prev.state
         group.record = trans.record
         io: list[_IoAction] = []
         reopened = False
         for act in trans.actions:
             if isinstance(act, Persist):
-                self._store.save(durable(trans.record))
+                try:
+                    self._store.save(durable(trans.record))
+                except BaseException:
+                    group.record = prev  # not persisted: do not adopt, keep the queued cancels
+                    raise
                 reopened = group.closed
             elif isinstance(act, Delete):
                 self._store.delete(trans.record.group_id)
@@ -788,12 +793,16 @@ class EmulatedLinkedOrderManager:
             replace(
                 leg,
                 unresolved_since=now,
+                # a cancel persisted but never answered may not have been sent: re-issue it
+                cancel_requested=leg.cancel_requested
+                and (leg.cancel_outcome is not None or is_terminal(leg)),
                 retry_at=None,
                 retry_delay_s=None,
                 fill_reported=None,
                 fill_reports=0,
             )
             if leg.status is not LegStatus.NOT_PLACED
+            and not (leg.status is LegStatus.FAILED and leg.client_order_id is None)
             else leg
             for leg in record.legs
         )
@@ -975,7 +984,8 @@ class EmulatedLinkedOrderManager:
             rec = group.record
             io = self._commit(group, resume(rec, self._now()))
             if (
-                group.record.state in (GroupState.PLACING, GroupState.EXITS_PLACING)
+                group.record.state
+                in (GroupState.PLACING, GroupState.EXITS_PLACING, GroupState.DEGRADED)
                 and can_place(group.record)
                 and len(group.record.legs) < leg_count(group.record)
             ):

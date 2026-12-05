@@ -172,6 +172,16 @@ def _exits_pending(record: GroupRecord) -> bool:
     )
 
 
+def _entry_in_flight(record: GroupRecord) -> bool:
+    """BRACKET whose entry may still fill (non-terminal or unresolved): exits must stay open."""
+    if record.spec.kind is not LinkKind.BRACKET or not record.legs:
+        return False
+    if record.winner_leg_index is not None or record.cancel_cause is not None:
+        return False
+    entry = record.legs[0]
+    return not is_terminal(entry) or is_unresolved(entry)
+
+
 def can_place(record: GroupRecord) -> bool:
     """I4: never place after TRIGGERED or after a cancel (explicit or rollback).
 
@@ -331,7 +341,11 @@ class _Ctx:
 
     def enter(self, state: GroupState) -> None:
         self.rec = replace(self.rec, state=state)
-        if state not in PLACEMENT_STATES and not can_place(self.rec):
+        if (
+            state not in PLACEMENT_STATES
+            and not can_place(self.rec)
+            and not _entry_in_flight(self.rec)
+        ):
             self.seal()
 
     def degrade(
@@ -412,7 +426,11 @@ class _Ctx:
             if cancel_outcome in _CANCEL_UNCERTAIN:
                 cancel_outcome = None
                 cancel_requested = cancel_requested and term
-            awaiting = new_status in _UNRESOLVED_STATUSES or understated_done
+            is_entry = self.rec.spec.kind is LinkKind.BRACKET and index == 0
+            stale_entry = (
+                is_entry and term and new_filled > _ZERO and status not in TERMINAL_STATUSES
+            )
+            awaiting = new_status in _UNRESOLVED_STATUSES or understated_done or stale_entry
         else:
             is_entry = self.rec.spec.kind is LinkKind.BRACKET and index == 0
             entry_pending = is_entry and term and (not is_terminal(leg) or new_filled > leg.filled)
@@ -531,7 +549,11 @@ class _Ctx:
             self._maybe_finish_cancel()
         elif state is GroupState.ARMED:
             self._link_broken()
-        elif state is GroupState.DEGRADED and not can_place(self.rec):
+        elif (
+            state is GroupState.DEGRADED
+            and not can_place(self.rec)
+            and not _entry_in_flight(self.rec)
+        ):
             self.seal()
 
     def _all_submitted(self) -> bool:
