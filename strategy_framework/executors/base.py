@@ -11,6 +11,7 @@ from strategy_framework.executors.events import (
     PriceUpdatedEvent,
 )
 from strategy_framework.hb_compat import EventBusAdapter
+from strategy_framework.protocols.clock import ClockProtocol, SystemClock
 
 if TYPE_CHECKING:
     import datetime
@@ -54,11 +55,22 @@ class ExecutorBase:
         market: MarketAccessProtocol,
         config: ExecutorConfigBase,
         bus: EventBusAdapter | None = None,
+        clock: ClockProtocol | None = None,
     ) -> None:
+        """Create an executor.
+
+        ``clock`` is the injectable time source (defaults to ``SystemClock``); it is
+        keyword-last so existing positional callers are unaffected.
+        """
+        self._clock: ClockProtocol = clock if clock is not None else SystemClock()
         self._market = market
         self._config = config
         self._state = ExecutorState.IDLE
         self.bus: EventBusAdapter = bus if bus is not None else EventBusAdapter()
+
+    @property
+    def clock(self) -> ClockProtocol:
+        return self._clock
 
     @property
     def state(self) -> ExecutorState:
