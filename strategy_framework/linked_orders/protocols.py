@@ -111,6 +111,13 @@ class LinkedGroupStore(Protocol):
         All-or-nothing: if this raises, the previous record must still be the stored one. The
         manager keeps its previous in-memory record on a raise, so a store that applied the
         write and then raised would be ahead of memory.
+
+        One mutation per transition: the manager performs at most one `save` or `delete` per
+        state transition (checked before any store call; a violation raises
+        `GroupInvariantError`). That single write is the commit point: once it returned, the
+        new record, its bookkeeping and its queued venue I/O are committed and never rolled
+        back, even if an event emitter raises afterwards (including `CancelledError`). Only a
+        raising write rolls the transition back.
         """
         ...
 
