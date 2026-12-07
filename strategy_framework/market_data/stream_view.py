@@ -140,12 +140,19 @@ class MarketDataStreamView:
         key = (gap.venue, gap.trading_pair)
         if gap.record_kind in _BOOK_KINDS:
             book = self._books.pop(key, None)
-            self._quotes.pop(key, None)  # else mid would fall back to an older quote
-            floor = max(gap.recv_ts_ns, book.ts_ns if book is not None else 0)
-            self._quote_floor[key] = max(self._quote_floor.get(key, 0), floor)
+            book_ts = book.ts_ns if book is not None else 0
+            self._raise_quote_floor(key, max(gap.recv_ts_ns, book_ts))
         elif gap.record_kind == "quote":
             self._quotes.pop(key, None)
             self._quote_floor[key] = max(self._quote_floor.get(key, 0), gap.recv_ts_ns)
+
+    def _raise_quote_floor(self, key: _Key, floor: int) -> None:
+        """Quotes below the floor are stale (else mid falls back to them); newer ones stay."""
+        floor = max(self._quote_floor.get(key, 0), floor)
+        self._quote_floor[key] = floor
+        quote = self._quotes.get(key)
+        if quote is not None and quote.recv_ts_ns < floor:
+            del self._quotes[key]
 
     def is_book_valid(self, venue: str, trading_pair: str) -> bool:
         return (venue, trading_pair) in self._books
