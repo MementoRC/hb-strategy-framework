@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import pandas as pd
-import pandas_ta as ta  # type: ignore[import-untyped]
+import pandas_ta as ta
 
 
 def bollinger_bands(
@@ -27,7 +27,7 @@ def bollinger_bands(
                       (0 = at lower band, 1 = at upper band).
     """
     result = df.copy()
-    bbands = ta.bbands(result["close"], length=length, std=std)
+    bbands = ta.bbands(result["close"], length=length, lower_std=std, upper_std=std)
     if bbands is None or bbands.empty:
         result["bb_upper"] = float("nan")
         result["bb_lower"] = float("nan")
