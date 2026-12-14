@@ -57,6 +57,7 @@ from strategy_framework.primitives import (
 )
 
 # Protocols
+from strategy_framework.protocols.clock import ClockProtocol, SystemClock, utc_now
 from strategy_framework.protocols.composites import (
     ActivationBoundsProtocol,
     BarrierControlProtocol,
@@ -72,6 +73,7 @@ from strategy_framework.protocols.event_bus import EventBusProtocol
 from strategy_framework.protocols.executor import ExecutorProtocol
 from strategy_framework.protocols.market import MarketAccessProtocol
 from strategy_framework.protocols.market_data import MarketDataProtocol
+from strategy_framework.protocols.market_data_stream import MarketDataStreamProtocol
 from strategy_framework.protocols.orchestrator import OrchestratorProtocol
 from strategy_framework.protocols.order import TrackedOrderProtocol
 from strategy_framework.protocols.trading_rules import TradingRulesProtocol
@@ -123,11 +125,13 @@ __all__ = [
     # Protocols
     "ActivationBoundsProtocol",
     "BarrierControlProtocol",
+    "ClockProtocol",
     "ConfigProtocol",
     "ControllerProtocol",
     "ExecutorProtocol",
     "MarketAccessProtocol",
     "MarketDataProtocol",
+    "MarketDataStreamProtocol",
     "OrderTrackingProtocol",
     "PnLHostProtocol",
     "PnLProtocol",
@@ -137,7 +141,9 @@ __all__ = [
     "OrchestratorProtocol",
     "TrackedOrderProtocol",
     "TradingRulesProtocol",
+    "SystemClock",
     "UpdatableConfigProtocol",
+    "utc_now",
     # Config
     "StrategyConfigBase",
 ]
