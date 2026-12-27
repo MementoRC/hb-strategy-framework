@@ -38,7 +38,7 @@ from strategy_framework.linked_orders.types import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable, Mapping, Sequence
 
     from data_type_primitives import LinkedOrderSpec, OrderState
 
@@ -170,6 +170,16 @@ def _exits_pending(record: GroupRecord) -> bool:
         and entry.filled > _ZERO
         and not is_unresolved(entry)
     )
+
+
+def _entry_in_flight(record: GroupRecord) -> bool:
+    """BRACKET whose entry may still fill (non-terminal or unresolved): exits must stay open."""
+    if record.spec.kind is not LinkKind.BRACKET or not record.legs:
+        return False
+    if record.winner_leg_index is not None or record.cancel_cause is not None:
+        return False
+    entry = record.legs[0]
+    return not is_terminal(entry) or is_unresolved(entry)
 
 
 def can_place(record: GroupRecord) -> bool:
@@ -331,7 +341,11 @@ class _Ctx:
 
     def enter(self, state: GroupState) -> None:
         self.rec = replace(self.rec, state=state)
-        if state not in PLACEMENT_STATES and not can_place(self.rec):
+        if (
+            state not in PLACEMENT_STATES
+            and not can_place(self.rec)
+            and not _entry_in_flight(self.rec)
+        ):
             self.seal()
 
     def degrade(
@@ -412,7 +426,11 @@ class _Ctx:
             if cancel_outcome in _CANCEL_UNCERTAIN:
                 cancel_outcome = None
                 cancel_requested = cancel_requested and term
-            awaiting = new_status in _UNRESOLVED_STATUSES or understated_done
+            is_entry = self.rec.spec.kind is LinkKind.BRACKET and index == 0
+            # a terminal entry is only resolved by a terminal poll: a stale OPEN answer (with or
+            # without fill) may hide a late fill
+            stale_entry = is_entry and term and status not in TERMINAL_STATUSES
+            awaiting = new_status in _UNRESOLVED_STATUSES or understated_done or stale_entry
         else:
             is_entry = self.rec.spec.kind is LinkKind.BRACKET and index == 0
             entry_pending = is_entry and term and (not is_terminal(leg) or new_filled > leg.filled)
@@ -531,7 +549,11 @@ class _Ctx:
             self._maybe_finish_cancel()
         elif state is GroupState.ARMED:
             self._link_broken()
-        elif state is GroupState.DEGRADED and not can_place(self.rec):
+        elif (
+            state is GroupState.DEGRADED
+            and not can_place(self.rec)
+            and not _entry_in_flight(self.rec)
+        ):
             self.seal()
 
     def _all_submitted(self) -> bool:
@@ -680,11 +702,16 @@ def begin_leg(record: GroupRecord, leg_index: int, link_tag: LinkTag, now: float
     if bracket and (record.state is GroupState.PLACING) != (leg_index == 0):
         msg = "a BRACKET places its entry first, then its exits"
         raise ValueError(msg)
+    leg = _new_leg(record, leg_index, link_tag, now)
+    return Transition(replace(record, legs=(*record.legs, leg)), (Persist(), PlaceLeg(leg_index)))
+
+
+def _new_leg(record: GroupRecord, leg_index: int, link_tag: LinkTag, now: float) -> LegRecord:
     spec_leg = record.spec.ordered_legs()[leg_index]
     amount = spec_leg.amount
-    if bracket and leg_index > 0:
+    if record.spec.kind is LinkKind.BRACKET and leg_index > 0:
         amount = min(amount, record.legs[0].filled)
-    leg = LegRecord(
+    return LegRecord(
         leg_index,
         spec_leg.role,
         link_tag,
@@ -694,18 +721,84 @@ def begin_leg(record: GroupRecord, leg_index: int, link_tag: LinkTag, now: float
         amount,
         unresolved_since=now,
     )
-    return Transition(replace(record, legs=(*record.legs, leg)), (Persist(), PlaceLeg(leg_index)))
+
+
+def size_known(leg: LegRecord) -> bool:
+    """False for a leg adopted from the venue: `LegSnapshot` carries no size (`placed_amount` 0).
+
+    A fill can never finish such a leg; only a terminal venue status can.
+    """
+    return leg.placed_amount > _ZERO
+
+
+def reserve_slots(record: GroupRecord, tags: Mapping[int, LinkTag], now: float) -> Transition:
+    """Recovery (I1): record every slot the venue shows occupied, before any fill is applied.
+
+    `tags` maps each slot to reserve to its link tag: every slot observed live at the venue,
+    plus every missing slot below the highest observed one (legs are submitted in order, so
+    those were submitted too). Each slot must be missing or a NOT_PLACED placeholder. A
+    reserved leg is PENDING_CREATE (unresolved, looked up by its tag, never resubmitted) with an
+    unknown size. One `Persist` for the whole reservation.
+    """
+    if not tags:
+        return Transition(record)
+    count = leg_count(record)
+    if not all(0 <= i < count for i in tags):
+        msg = f"slot out of range for a {count}-leg group: {sorted(tags)}"
+        raise ValueError(msg)
+    specs = record.spec.ordered_legs()
+    legs = list(record.legs)
+    for i in range(max(tags) + 1):
+        if i < len(legs) and legs[i].status is not LegStatus.NOT_PLACED:
+            continue
+        if i not in tags:
+            msg = f"slot {i} is free below a reserved slot but has no tag"
+            raise ValueError(msg)
+        leg = LegRecord(
+            i,
+            specs[i].role,
+            tags[i],
+            None,
+            LegStatus.PENDING_CREATE,
+            _ZERO,
+            _ZERO,  # unknown venue size (see `size_known`)
+            unresolved_since=now,
+        )
+        if i < len(legs):
+            legs[i] = leg
+        else:
+            legs.append(leg)
+    return Transition(replace(record, legs=tuple(legs)), (Persist(),))
+
+
+def unseal(record: GroupRecord) -> GroupRecord:
+    """Drop NOT_PLACED placeholders of a sealed DEGRADED bracket (before reconciliation).
+
+    Older versions sealed the unplaced exits when a bracket degraded; the placeholders then
+    count as submitted legs and block the protective exits for good, and a later entry fill
+    would close the group without exits. The state machine re-seals only once the entry is
+    confirmed terminal with zero fill (`_Ctx._progress`).
+    """
+    if (
+        record.spec.kind is not LinkKind.BRACKET
+        or record.state is not GroupState.DEGRADED
+        or record.winner_leg_index is not None
+        or record.cancel_cause is not None
+        or not record.legs
+    ):
+        return record
+    kept = list(record.legs)
+    while len(kept) > 1 and kept[-1].status is LegStatus.NOT_PLACED:
+        kept.pop()
+    return record if len(kept) == len(record.legs) else replace(record, legs=tuple(kept))
 
 
 def _merge_fill(ctx: _Ctx, index: int, fill: LegFill) -> None:
     leg = ctx.rec.legs[index]
     if fill.cumulative_filled <= leg.filled:
         return
-    status = (
-        LegStatus.FILLED
-        if fill.cumulative_filled >= leg.placed_amount
-        else LegStatus.PARTIALLY_FILLED
-    )
+    done = size_known(leg) and fill.cumulative_filled >= leg.placed_amount
+    status = LegStatus.FILLED if done else LegStatus.PARTIALLY_FILLED
     ctx.merge(index, status, fill.cumulative_filled, confirmed=False)
 
 

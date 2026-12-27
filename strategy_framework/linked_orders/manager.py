@@ -88,9 +88,11 @@ from strategy_framework.linked_orders.state import (
     mark_link_broken,
     new_group,
     request_cancel,
+    reserve_slots,
     residual_filled,
     resume,
     tick,
+    unseal,
     withdraw_cancel,
 )
 from strategy_framework.linked_orders.store import InMemoryLinkedGroupStore
@@ -151,6 +153,8 @@ class _Group:
     drive_pending: bool = False
     inflight: set[int] = field(default_factory=set)
     getting: set[int] = field(default_factory=set)  # legs with a `get_leg` call outstanding
+    # committed venue I/O not handed out yet (an emitter raised, or its execution was cut off)
+    outbox: list[CancelLeg | GetLeg] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -347,7 +351,12 @@ class EmulatedLinkedOrderManager:
             if index is None or not self._intake.accept(fill, group.record.legs[index].filled):
                 return
             trans = apply_fill(group.record, fill, self._now(), closed=group.closed)
-            io = self._commit(group, trans)
+            try:
+                self._save(group, trans)
+            except BaseException:
+                self._intake.forget(fill)  # not saved: the venue's re-send must be accepted
+                raise
+            io = self._publish(group, trans)  # committed: the fill id stays seen
         await self._after(group, io)
 
     async def tick(self) -> None:
@@ -365,12 +374,22 @@ class EmulatedLinkedOrderManager:
             await self._after(group, io)
 
     async def recover(self, targets: Sequence[str]) -> None:
-        """Reconcile the store with the venue in both directions (restart recovery)."""
+        """Reconcile the store with the venue in both directions (restart recovery).
+
+        I1 (slot reservation): every slot the venue shows occupied is recorded first, whatever
+        the listing order and whatever its fills; only then are fills applied, legs sealed and
+        groups resumed. An observed live order is never resubmitted.
+        """
         now = self._now()
         groups = [self._load(record, now) for record in self._store.load_all()]
+        observed, orphans = await self._scan_venue(targets)
+        for group_id, seen in observed.items():
+            await self._reserve(self._groups[group_id], seen)
         for group in groups:
             await self._reconcile_store_to_venue(group)
-        orphans = await self._reconcile_venue_to_store(targets)
+        for group_id, seen in observed.items():
+            for index, snap in seen:
+                await self._match_leg(self._groups[group_id], index, snap)
         for group in groups:
             await self._resume(group)
         self._seed_counter()
@@ -518,11 +537,16 @@ class EmulatedLinkedOrderManager:
                 raise LinkIdCodecError(group_id, index, tag)
 
     async def _drive(self, group: _Group) -> None:
-        """Submit legs one at a time while the state machine allows it."""
+        """Submit legs one at a time while the state machine allows it.
+
+        `drive_pending` is cleared only once a drive ran to completion: a drive cut short (a
+        failed write-ahead save, a cancellation) leaves it set, so the next tick drives again.
+        """
         group.driving = True
         try:
             while (step := await self._begin_next(group)) is not None:
                 await self._submit(group, *step)
+            group.drive_pending = False
         finally:
             group.driving = False
 
@@ -534,9 +558,7 @@ class EmulatedLinkedOrderManager:
             if not can_place(rec) or index >= leg_count(rec) or (entry_only and index >= 1):
                 return None
             tag = self._codec.encode(rec.group_id, index)
-            trans = begin_leg(rec, index, tag, self._now())
-            self._commit(group, trans)
-            group.drive_pending = False
+            self._save(group, begin_leg(rec, index, tag, self._now()))  # no events, no I/O
             group.inflight.add(index)
             leg = group.record.legs[index]
             spec_leg = rec.spec.ordered_legs()[index]
@@ -568,63 +590,125 @@ class EmulatedLinkedOrderManager:
         cid = reply.client_order_id if isinstance(reply, OrderOutcomeUnknownError) else reply
         if cid is None:  # lost reply with no id: stays PENDING_CREATE until a tag lookup
             return []
+        saved_buffer = self._buffer
         replay = self._take_buffered(cid)
         make = leg_unknown if unknown else leg_placed
-        trans = make(
-            rec,
-            index,
-            cid,
-            now,
-            closed=group.closed,
-            replay=replay,
-            confirmations=self._config.understated_fill_confirmations,
-        )
-        return self._commit(group, trans)
+        try:
+            trans = make(
+                rec,
+                index,
+                cid,
+                now,
+                closed=group.closed,
+                replay=replay,
+                confirmations=self._config.understated_fill_confirmations,
+            )
+            self._save(group, trans)
+        except BaseException:
+            self._restore_replay(saved_buffer, replay)  # not saved: keep them for later
+            raise
+        return self._publish(group, trans)  # committed: the replayed reports are consumed
+
+    def _restore_replay(
+        self, saved_buffer: deque[_Buffered], replay: list[OrderState | LegFill]
+    ) -> None:
+        self._buffer = saved_buffer
+        for item in replay:
+            if isinstance(item, LegFill):
+                self._intake.forget(item)
 
     # ------------------------------------------------------------------ action execution
 
     def _commit(self, group: _Group, trans: Transition) -> list[_IoAction]:
-        """Adopt a transition (call under the group lock): persist, emit, collect venue I/O."""
-        prev_state = group.record.state
+        """Adopt a transition (call under the group lock): `_save`, then `_publish`."""
+        self._save(group, trans)
+        return self._publish(group, trans)
+
+    def _save(self, group: _Group, trans: Transition) -> None:
+        """The commit point (I2). Raises only if the store write failed; nothing is adopted then.
+
+        A transition performs at most one store mutation (`Persist` or `Delete`), checked before
+        any store I/O. Once the write succeeded, the record swap, the bookkeeping and the
+        transition's venue I/O (queued on `group.outbox`) are committed: never rolled back.
+        """
+        writes = [act for act in trans.actions if isinstance(act, (Persist, Delete))]
+        if len(writes) > 1:
+            raise GroupInvariantError(
+                trans.record.group_id, f"{len(writes)} store mutations in one transition"
+            )
+        if writes and isinstance(writes[0], Persist):
+            self._store.save(durable(trans.record))
+            group.closed = False  # a closed group that saves again is reopened
+        elif writes:
+            self._store.delete(trans.record.group_id)
+            group.closed, group.closed_at = True, self._now()
+        prev = group.record
+        prev_state = prev.state
         group.record = trans.record
-        io: list[_IoAction] = []
-        reopened = False
-        for act in trans.actions:
-            if isinstance(act, Persist):
-                self._store.save(durable(trans.record))
-                reopened = group.closed
-            elif isinstance(act, Delete):
-                self._store.delete(trans.record.group_id)
-                group.closed, group.closed_at = True, self._now()
-            elif isinstance(act, Emit):
-                self._emit(act.event)
-            elif isinstance(act, (CancelLeg, GetLeg)):
-                io.append(act)
-        if reopened:
-            group.closed = False
         for leg in trans.record.legs:
             if leg.client_order_id is not None:
                 self._by_cid[leg.client_order_id] = trans.record.group_id
-        if prev_state is not GroupState.EXITS_PLACING and trans.record.state is (
+        entered_exits = prev_state is not GroupState.EXITS_PLACING and trans.record.state is (
             GroupState.EXITS_PLACING
-        ):
+        )
+        # DEGRADED never blocks protective exits: drive them once the entry fill is confirmed
+        degraded_exits = (
+            trans.record.state is GroupState.DEGRADED
+            and can_place(trans.record)
+            and not can_place(prev)
+            and len(trans.record.legs) < leg_count(trans.record)
+        )
+        if entered_exits or degraded_exits:
             group.drive_pending = True
+        group.outbox.extend(act for act in trans.actions if isinstance(act, (CancelLeg, GetLeg)))
+
+    def _publish(self, group: _Group, trans: Transition) -> list[_IoAction]:
+        """Emit a committed transition's events, then hand out the committed venue I/O.
+
+        An emitter that raises (even `CancelledError`) cannot lose the I/O: it stays on the
+        outbox and the next commit of this group (at the latest the next tick) hands it out.
+        """
+        for act in trans.actions:
+            if isinstance(act, Emit):
+                self._emit(act.event)
+        io, group.outbox = group.outbox, []
         return io
 
     async def _after(self, group: _Group, io: list[_IoAction]) -> None:
         await self._exec(group, io)
         if group.drive_pending and not group.driving:
-            group.drive_pending = False
             await self._drive(group)
 
     async def _exec(self, group: _Group, io: list[_IoAction]) -> None:
         queue = deque(io)
-        while queue:
-            act = queue.popleft()
-            if isinstance(act, CancelLeg):
-                queue.extend(await self._do_cancel(group, act.leg_index))
-            else:
-                queue.extend(await self._do_get(group, act.leg_index))
+        current: _IoAction | None = None
+        try:
+            while queue:
+                current = queue.popleft()
+                if isinstance(current, CancelLeg):
+                    queue.extend(await self._do_cancel(group, current.leg_index))
+                else:
+                    queue.extend(await self._do_get(group, current.leg_index))
+        except BaseException:
+            self._requeue_cancels(group, [current, *queue])
+            raise
+
+    @staticmethod
+    def _requeue_cancels(group: _Group, acts: list[_IoAction | None]) -> None:
+        """Unsent (or unanswered) cancels stay committed: back on the outbox, not dropped.
+
+        Their `cancel_requested` is durable, so a tick would never dispatch them again; the
+        next commit of this group hands them out instead. A `get_leg` is retried by `tick`.
+        """
+        legs = group.record.legs
+        group.outbox[:0] = [
+            act
+            for act in acts
+            if isinstance(act, CancelLeg)
+            and legs[act.leg_index].cancel_requested
+            and legs[act.leg_index].cancel_outcome is None
+            and not is_terminal(legs[act.leg_index])
+        ]
 
     async def _do_cancel(self, group: _Group, index: int) -> list[_IoAction]:
         async with group.lock:
@@ -688,15 +772,11 @@ class EmulatedLinkedOrderManager:
                     confirmations=self._config.understated_fill_confirmations,
                     replay=replay,
                 )
-                return self._commit(group, trans)
+                self._save(group, trans)
             except BaseException:
-                # The adoption did not persist: keep the buffered reports for a later replay.
-                group.record = rec
-                self._buffer = saved_buffer
-                for item in replay:
-                    if isinstance(item, LegFill):
-                        self._intake.forget(item)
+                self._restore_replay(saved_buffer, replay)  # not saved: keep them for later
                 raise
+            return self._publish(group, trans)
 
     @staticmethod
     def _warn_cid_disagreement(
@@ -784,16 +864,21 @@ class EmulatedLinkedOrderManager:
     def _load(self, record: GroupRecord, now: float) -> _Group:
         """Adopt a stored record; every leg that reached (or may have reached) the venue is
         unresolved until the venue answers, which defers any cancel until all are reconciled."""
+        record = unseal(record)
         legs = tuple(
             replace(
                 leg,
                 unresolved_since=now,
+                # a cancel persisted but never answered may not have been sent: re-issue it
+                cancel_requested=leg.cancel_requested
+                and (leg.cancel_outcome is not None or is_terminal(leg)),
                 retry_at=None,
                 retry_delay_s=None,
                 fill_reported=None,
                 fill_reports=0,
             )
             if leg.status is not LegStatus.NOT_PLACED
+            and not (leg.status is LegStatus.FAILED and leg.client_order_id is None)
             else leg
             for leg in record.legs
         )
@@ -838,51 +923,86 @@ class EmulatedLinkedOrderManager:
                 continue
             await self._exec(group, await self._apply_snapshot(group, leg.leg_index, snapshot))
 
-    async def _reconcile_venue_to_store(self, targets: Sequence[str]) -> set[GroupId]:
+    async def _scan_venue(
+        self, targets: Sequence[str]
+    ) -> tuple[dict[GroupId, list[tuple[int, LegSnapshot]]], set[GroupId]]:
+        """List the open legs: (slot, snapshot) per known group, in listing order; orphans."""
+        observed: dict[GroupId, list[tuple[int, LegSnapshot]]] = {}
         orphans: set[GroupId] = set()
         for target in targets:
             for snap in await self._list_open(target):
-                if snap.link_tag is None:  # nothing to decode: fall back to the client order id
-                    await self._match_tagless(snap, target)
-                    continue
-                decoded = self._decode(snap.link_tag)
-                if decoded is None:
-                    self._log_undecodable(target, snap.link_tag)
-                    continue
-                group_id, index = decoded
-                if self._allocator is None:
-                    self._next_id = max(self._next_id, group_id + 1)
-                group = self._groups.get(group_id)
-                if group is None and self._allocator is not None:
-                    # open on the venue, not adopted; recorded even if the snapshot is rejected
-                    self._live_foreign_ids.add(group_id)
-                if not self._valid_snapshot(snap, f"list_open_legs for {target}"):
-                    continue  # no information: neither an orphan nor a match
-                if group is None:
-                    orphans.add(group_id)
-                    await self._handle_orphan(target, group_id, index, snap)
-                else:
-                    await self._match_leg(group, index, snap)
-        return orphans
+                found = await self._locate(target, snap, orphans)
+                if found is not None:
+                    observed.setdefault(found[0], []).append((found[1], snap))
+        return observed, orphans
 
-    async def _match_tagless(self, snap: LegSnapshot, target: str) -> None:
+    async def _locate(
+        self, target: str, snap: LegSnapshot, orphans: set[GroupId]
+    ) -> tuple[GroupId, int] | None:
+        """(group id, slot) of an open leg of a known group; orphans are reported here."""
+        if snap.link_tag is None:  # nothing to decode: fall back to the client order id
+            return self._locate_tagless(target, snap)
+        decoded = self._decode(snap.link_tag)
+        if decoded is None:
+            self._log_undecodable(target, snap.link_tag)
+            return None
+        group_id, index = decoded
+        if self._allocator is None:
+            self._next_id = max(self._next_id, group_id + 1)
+        known = group_id in self._groups
+        if not known and self._allocator is not None:
+            # open on the venue, not adopted; recorded even if the snapshot is rejected
+            self._live_foreign_ids.add(group_id)
+        if not self._valid_snapshot(snap, f"list_open_legs for {target}"):
+            return None  # no information: neither an orphan nor a match
+        if known:
+            return decoded
+        orphans.add(group_id)
+        await self._handle_orphan(target, group_id, index, snap)
+        return None
+
+    def _locate_tagless(self, target: str, snap: LegSnapshot) -> tuple[GroupId, int] | None:
         """A snapshot without a link tag can only be matched to a stored leg by its cid."""
         group = self._group_for(snap.client_order_id)
-        index = None
-        if group is not None:
-            index = next(
-                (
-                    leg.leg_index
-                    for leg in group.record.legs
-                    if leg.client_order_id == snap.client_order_id
-                ),
-                None,
-            )
+        index = None if group is None else find_leg(group.record, snap.client_order_id)
         if group is None or index is None:
             logger.debug("tagless open leg matches no stored leg; skipped (%s)", target)
-            return
-        if self._valid_snapshot(snap, f"list_open_legs for {target}"):
-            await self._match_leg(group, index, snap)
+            return None
+        if not self._valid_snapshot(snap, f"list_open_legs for {target}"):
+            return None
+        return group.record.group_id, index
+
+    async def _reserve(self, group: _Group, seen: list[tuple[int, LegSnapshot]]) -> None:
+        """I1: record every slot the venue shows occupied before any fill is applied."""
+        async with group.lock:
+            tags = self._slot_tags(group.record, seen)
+            if not tags:
+                return
+            io = self._commit(group, reserve_slots(group.record, tags, self._now()))
+        await self._exec(group, io)
+
+    def _slot_tags(
+        self, rec: GroupRecord, seen: list[tuple[int, LegSnapshot]]
+    ) -> dict[int, LinkTag]:
+        """Tags of the slots to reserve: free observed slots and the free slots below them.
+
+        Out-of-range slots are left to `_match_leg` (mismatch handling). A free slot below an
+        observed one was submitted too (legs go out in order): it gets its own codec tag.
+        """
+        count = len(rec.spec.legs)
+        observed = {i: s.link_tag for i, s in seen if s.link_tag is not None and 0 <= i < count}
+
+        def free(i: int) -> bool:
+            return i >= len(rec.legs) or rec.legs[i].status is LegStatus.NOT_PLACED
+
+        top = max((i for i in observed if free(i)), default=None)
+        if top is None:
+            return {}
+        return {
+            i: tag if (tag := observed.get(i)) is not None else self._codec.encode(rec.group_id, i)
+            for i in range(top + 1)
+            if free(i)
+        }
 
     def _log_undecodable(self, target: str, tag: LinkTag) -> None:
         """WARNING once per (target, tag) per manager (bounded); DEBUG afterwards."""
@@ -909,12 +1029,15 @@ class EmulatedLinkedOrderManager:
             return []
 
     def _decode(self, tag: LinkTag | None) -> tuple[GroupId, int] | None:
+        """The codec's (group id, slot), or None for anything else (it never raises)."""
         if tag is None:
             return None
         try:
-            return self._codec.decode(tag)
+            group_id, index = self._codec.decode(tag)  # type: ignore[misc]
         except Exception:
             return None
+        ints = all(isinstance(v, int) and not isinstance(v, bool) for v in (group_id, index))
+        return (group_id, index) if ints else None
 
     async def _handle_orphan(
         self, target: str, group_id: GroupId, index: int, snap: LegSnapshot
@@ -954,15 +1077,16 @@ class EmulatedLinkedOrderManager:
         return leg.client_order_id == snap.client_order_id
 
     async def _match_leg(self, group: _Group, index: int, snap: LegSnapshot) -> None:
+        """Apply a listed snapshot to its (already reserved) slot; anything else is a mismatch."""
         rec = group.record
-        leg = rec.legs[index] if index < len(rec.legs) else None
+        leg = rec.legs[index] if 0 <= index < len(rec.legs) else None
         if leg is not None and self._leg_matches(leg, snap):
             if leg.client_order_id is None and leg.status in _PLACEABLE_STATUSES:
                 await self._exec(group, await self._apply_snapshot(group, index, snap))
             return
         async with group.lock:
             trans = mark_link_broken(
-                rec,
+                group.record,
                 index,
                 f"venue order {snap.client_order_id} does not match the stored leg {index}",
                 self._now(),
@@ -975,7 +1099,8 @@ class EmulatedLinkedOrderManager:
             rec = group.record
             io = self._commit(group, resume(rec, self._now()))
             if (
-                group.record.state in (GroupState.PLACING, GroupState.EXITS_PLACING)
+                group.record.state
+                in (GroupState.PLACING, GroupState.EXITS_PLACING, GroupState.DEGRADED)
                 and can_place(group.record)
                 and len(group.record.legs) < leg_count(group.record)
             ):

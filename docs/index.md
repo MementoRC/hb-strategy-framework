@@ -10,7 +10,10 @@ Strategy framework sub-package for Hummingbot.
 ## Installation
 
 ```bash
-pip install hb-strategy-framework
+# Not published on PyPI: clone the repository and use Pixi
+git clone https://github.com/MementoRC/hb-strategy-framework.git
+cd hb-strategy-framework
+pixi install
 ```
 
 ## Quick Start
