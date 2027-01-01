@@ -47,8 +47,8 @@ class TestOrderBookSnapshot:
 
     def test_empty_book(self) -> None:
         snap = OrderBookSnapshot(timestamp=0, bids=[], asks=[])
-        assert snap.bids == []
-        assert snap.asks == []
+        assert not snap.bids
+        assert not snap.asks
 
     def test_best_bid_ask(self) -> None:
         snap = OrderBookSnapshot(
